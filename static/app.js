@@ -1,11 +1,10 @@
-// LINE 內建瀏覽器無法順利下載 Word／PDF，自動改用手機預設瀏覽器開啟。
-(function escapeLineInAppBrowser() {
-  if (!/\bLine\//i.test(navigator.userAgent)) return;
-  const url = new URL(window.location.href);
-  if (url.searchParams.get("openExternalBrowser") === "1") return;
-  url.searchParams.set("openExternalBrowser", "1");
-  window.location.replace(url.toString());
-})();
+// LINE／Threads／臉書等 App 內建瀏覽器的跳轉與提示，放在 index.html <head> 最前面處理。
+
+// 記錄畫面最後一次切到背景的時間：iPhone 切 App 或鎖螢幕時，進行中的上傳會被系統中斷。
+let lastHiddenAt = document.visibilityState === "hidden" ? Date.now() : 0;
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") lastHiddenAt = Date.now();
+});
 
 const form = document.querySelector("#convertForm");
 const fileInput = document.querySelector("#fileInput");
@@ -84,6 +83,7 @@ function currentFormData() {
 async function fetchWithTimeout(url, options = {}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const startedAt = Date.now();
   try {
     return await fetch(url, { ...options, signal: controller.signal });
   } catch (error) {
@@ -91,6 +91,13 @@ async function fetchWithTimeout(url, options = {}) {
       ? new Error("線上轉換等待逾時。檔案可能太大或圖片太多，請稍後再試，或先壓縮圖片後重新上傳。")
       : new Error("連不上轉換伺服器，請確認網路連線後再試一次。");
     wrapped.kind = error.name === "AbortError" ? "timeout" : "network";
+    // 給開發者看的細節：瀏覽器原始錯誤、按下後幾毫秒失敗、畫面有沒有被切到背景、手機是否顯示有網路。
+    wrapped.raw = `${error.name || "Error"}: ${error.message || ""}`.slice(0, 200);
+    wrapped.elapsedMs = Date.now() - startedAt;
+    wrapped.pageState = document.visibilityState === "hidden"
+      ? "hidden"
+      : (lastHiddenAt >= startedAt ? "went-hidden" : "visible");
+    wrapped.online = navigator.onLine;
     throw wrapped;
   } finally {
     clearTimeout(timeout);
@@ -114,7 +121,10 @@ function reportFailure(action, { error, res, json } = {}) {
   if (!feedback) return;
   const file = fileInput.files[0]?.name || "";
   if (error) {
-    feedback.reportError({ kind: error.kind || "network", action, message: error.message, file });
+    feedback.reportError({
+      kind: error.kind || "network", action, message: error.message, file,
+      raw: error.raw, elapsedMs: error.elapsedMs, pageState: error.pageState, online: error.online,
+    });
   } else if (res && !json?.code) {
     feedback.reportError({ kind: "server", action, message: json?.error || "伺服器回應異常", status: res.status, file });
   } else {

@@ -216,6 +216,7 @@ CLIENT_ERROR_KINDS = {
     "script": "網頁程式錯誤",
 }
 CLIENT_ACTIONS = {"analyze": "分析原始檔", "convert": "校正並輸出", "clear": "清除", "page": "瀏覽網頁", "feedback": "送出回報"}
+PAGE_STATES = {"visible": "一直在前景", "hidden": "失敗時在背景", "went-hidden": "途中曾切到背景（切 App、鎖螢幕）"}
 _notify_lock = threading.Lock()
 _rate_hits: dict[str, list[float]] = {}
 _recent_alerts: dict[str, float] = {}
@@ -245,8 +246,12 @@ def mask_ip(ip: str) -> str:
 def short_user_agent(ua: str) -> str:
     ua = ua or ""
     browser = next(
-        (name for key, name in (("Line/", "LINE 內建瀏覽器"), ("FBAN", "Facebook 內建瀏覽器"), ("FBAV", "Facebook 內建瀏覽器"),
-                                ("Edg/", "Edge"), ("OPR/", "Opera"), ("SamsungBrowser", "Samsung 瀏覽器"), ("Firefox/", "Firefox"),
+        # App 內建瀏覽器要排在一般瀏覽器前面（它們的 UA 也含 Safari/Chrome）；Threads 的內部代號是 Barcelona。
+        (name for key, name in (("Line/", "LINE 內建瀏覽器"), ("Barcelona", "Threads 內建瀏覽器"),
+                                ("Instagram", "Instagram 內建瀏覽器"), ("MicroMessenger", "微信內建瀏覽器"),
+                                ("Messenger", "Messenger 內建瀏覽器"), ("FBAN", "Facebook 內建瀏覽器"),
+                                ("FBAV", "Facebook 內建瀏覽器"), ("FB_IAB", "Facebook 內建瀏覽器"), ("KAKAOTALK", "KakaoTalk 內建瀏覽器"),
+                                ("GSA/", "Google App 內建瀏覽器"), ("Edg/", "Edge"), ("OPR/", "Opera"), ("SamsungBrowser", "Samsung 瀏覽器"), ("Firefox/", "Firefox"),
                                 ("CriOS", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari")) if key in ua),
         "其他瀏覽器",
     )
@@ -1603,7 +1608,24 @@ def client_error():
     if not kind:
         return error_response("未知的錯誤類型。", 400, "CLIENT_ERROR_INVALID")
     message = clean_text(data.get("message"), 400) or "（沒有訊息）"
-    if rate_limited(f"client-error:{client_ip()}", 10, 600) or recently_alerted(f"client|{kind}|{message[:120]}"):
+    raw = clean_text(data.get("raw"), 200)
+    try:
+        elapsed_ms = max(0, min(int(data.get("elapsed_ms")), 3_600_000)) if data.get("elapsed_ms") not in (None, "") else None
+    except (TypeError, ValueError):
+        elapsed_ms = None
+    page_state = PAGE_STATES.get(data.get("page_state"))
+    online = data.get("online") if isinstance(data.get("online"), bool) else None
+    ua_text = short_user_agent(request.headers.get("User-Agent", ""))
+    throttled = rate_limited(f"client-error:{client_ip()}", 10, 600)
+    duplicate = not throttled and recently_alerted(f"client|{kind}|{message[:120]}")
+    # 每一筆都寫進紀錄（不含檔名與 IP），被「10 分鐘只通知一次」略過的也查得到細節。
+    log_usage(
+        "client_error", kind=kind, action=data.get("action") if data.get("action") in CLIENT_ACTIONS else "other",
+        raw=raw or None, elapsed_ms=elapsed_ms, page_state=data.get("page_state") if page_state else None,
+        online=online, browser=ua_text, delayed=bool(data.get("delayed")) or None,
+        notified=not (throttled or duplicate),
+    )
+    if throttled or duplicate:
         return jsonify({"ok": True, "skipped": True})
     action = CLIENT_ACTIONS.get(data.get("action"), "其他操作")
     lines = [
@@ -1611,6 +1633,19 @@ def client_error():
         f"🧩 類型：{CLIENT_ERROR_KINDS[kind]}（{action}）",
         f"🔍 細節：{message}",
     ]
+    if raw:
+        lines.append(f"🔬 瀏覽器原始錯誤：{raw}")
+    timing = []
+    if elapsed_ms is not None:
+        timing.append(f"按下後 {elapsed_ms / 1000:.1f} 秒失敗")
+    if page_state:
+        timing.append(f"畫面：{page_state}")
+    if online is not None:
+        timing.append("網路：" + ("手機顯示有連線" if online else "手機顯示離線"))
+    if timing:
+        lines.append("⏳ " + "｜".join(timing))
+    if "內建瀏覽器" in ua_text:
+        lines.append("📱 老師用的是 App 內建瀏覽器，上傳／下載本來就容易中斷；網頁已提示改用一般瀏覽器開啟。")
     status = clean_text(data.get("status"), 10)
     if status:
         lines.append(f"📡 HTTP 狀態：{status}")

@@ -70,7 +70,10 @@
   }
 
   // 伺服器看不到的錯誤（連不上、逾時、回應異常、網頁程式錯誤），由網頁主動回報。
-  function reportError({ kind, action = "page", message = "", status = "", file = "", source = "" }) {
+  function reportError({
+    kind, action = "page", message = "", status = "", file = "", source = "",
+    raw = "", elapsedMs = null, pageState = "", online = null,
+  }) {
     recordError(`${message}${status ? `（HTTP ${status}）` : ""}`);
     const payload = {
       kind,
@@ -79,6 +82,10 @@
       status: status ? String(status) : "",
       file: String(file || "").slice(0, 80),
       source: String(source || "").slice(0, 160),
+      raw: String(raw || "").slice(0, 200),
+      elapsed_ms: Number.isFinite(elapsedMs) ? Math.round(elapsedMs) : null,
+      page_state: pageState || "",
+      online: typeof online === "boolean" ? online : null,
       version: VERSION,
     };
     postJson("/api/client-error", payload).catch(() => savePending(payload));

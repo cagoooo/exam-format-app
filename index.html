@@ -1,8 +1,98 @@
 <!doctype html>
-<html lang="zh-Hant" data-app-version="2026.12.01-2">
+<html lang="zh-Hant" data-app-version="2026.12.01-3">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- 🛡️ App 內建瀏覽器防護：LINE／Threads／臉書／IG 等內建瀏覽器上傳考卷容易中斷，Word／PDF 也常下載不了 -->
+  <!-- LINE → 自動帶 openExternalBrowser=1 跳系統瀏覽器；其他 App → Android 自動用 intent:// 叫出 Chrome（每分頁只試一次）＋可關閉的引導；iPhone 只能引導 -->
+  <script>
+    (function () {
+      var ua = navigator.userAgent || "";
+      var isLine = /\bLine\//i.test(ua);
+      var isOtherInApp = /FBAN|FBAV|FB_IAB|Instagram|Messenger|MicroMessenger|KAKAOTALK|Barcelona/i.test(ua);
+      var isAndroid = /Android/i.test(ua);
+
+      if (isLine && location.search.indexOf("openExternalBrowser=1") === -1) {
+        // LINE 官方參數：自動改用外部瀏覽器重開本頁（保留原有 query 與 hash）
+        var sep = location.search ? "&" : "?";
+        location.replace(location.href.split("#")[0] + sep + "openExternalBrowser=1" + location.hash);
+        return;
+      }
+      if (!isOtherInApp) return;
+
+      var appName = /Barcelona/i.test(ua) ? "Threads"
+        : /Instagram/i.test(ua) ? "Instagram"
+        : /MicroMessenger/i.test(ua) ? "微信"
+        : /Messenger/i.test(ua) ? "Messenger"
+        : /KAKAOTALK/i.test(ua) ? "KakaoTalk"
+        : "臉書";
+      window.EXAM_IN_APP_BROWSER = appName;
+
+      // Android：用 intent:// 指定 Chrome 開啟本頁（保留 query 與 hash）。
+      // 沒裝 Chrome 時改回內建瀏覽器開「帶 iabEscape=1 的本頁」，不再重試，避免無限跳轉。
+      var chromeIntent = "";
+      if (isAndroid) {
+        var fallback = location.href.split("#")[0]
+          + (location.search ? "&" : "?") + "iabEscape=1" + location.hash;
+        chromeIntent = "intent://" + location.host + location.pathname + location.search + location.hash
+          + "#Intent;scheme=" + location.protocol.replace(":", "")
+          + ";package=com.android.chrome"
+          + ";S.browser_fallback_url=" + encodeURIComponent(fallback) + ";end";
+      }
+      var autoJump = false;
+      var dismissed = false;
+      try { dismissed = sessionStorage.getItem("inAppGuideDismissed") === "1"; } catch (e) { /* 部分 App 停用 sessionStorage */ }
+      if (chromeIntent) {
+        autoJump = location.search.indexOf("iabEscape=1") === -1;
+        try { autoJump = autoJump && sessionStorage.getItem("iabEscapeTried") !== "1"; } catch (e) { /* 同上 */ }
+      }
+      var howTo = /iPhone|iPad|iPod/i.test(ua)
+        ? "點右上角或右下角「<b>⋯</b>」→ 選「<b style=\"color:#4ade80;\">在外部瀏覽器開啟</b>」或「<b style=\"color:#4ade80;\">以 Safari 開啟</b>」"
+        : "點右上角「<b>⋯</b>」→ 選「<b style=\"color:#4ade80;\">用預設瀏覽器開啟</b>」";
+
+      function showBanner() {
+        if (document.getElementById("inapp-browser-banner")) return;
+        var bar = document.createElement("div");
+        bar.id = "inapp-browser-banner";
+        bar.setAttribute("role", "note");
+        bar.style.cssText = "position:sticky;top:0;z-index:9000;background:#fef3c7;color:#78350f;border-bottom:1px solid #f59e0b;padding:8px 14px;font-size:14px;line-height:1.6;text-align:center;font-family:system-ui,'Microsoft JhengHei',sans-serif;";
+        bar.innerHTML = "⚠️ 目前在 <b>" + appName + " 內建瀏覽器</b>，上傳或下載 Word／PDF 可能失敗。建議" + howTo.replace(/<b style="color:#4ade80;">/g, "<b>") + "。";
+        document.body.insertBefore(bar, document.body.firstChild);
+      }
+
+      document.addEventListener("DOMContentLoaded", function () {
+        if (dismissed) { showBanner(); return; }
+        var d = document.createElement("div");
+        d.id = "inapp-browser-guide";
+        d.setAttribute("role", "dialog");
+        d.setAttribute("aria-modal", "true");
+        d.style.cssText = "position:fixed;inset:0;z-index:99999;background:#0f172a;color:#fff;display:flex;align-items:center;justify-content:center;padding:24px;overflow-y:auto;font-family:system-ui,'Microsoft JhengHei',sans-serif;";
+        var chromeBtn = chromeIntent
+          ? '<a id="inapp-open-chrome" href="' + chromeIntent.replace(/"/g, "&quot;") + '" style="display:block;margin:22px 0 4px;padding:14px 18px;border-radius:999px;background:#22c55e;color:#052e16;font-size:17px;font-weight:800;text-decoration:none;">用 Chrome 開啟</a>'
+            + '<p style="font-size:13px;color:#94a3b8;margin:8px 0 18px;">按了沒反應，再照下面的方法</p>'
+          : "";
+        d.innerHTML = '<div style="max-width:420px;width:100%;box-sizing:border-box;text-align:center;background:#1e293b;border-radius:16px;padding:32px 26px;">'
+          + '<div style="font-size:52px;">🌐</div>'
+          + '<h2 style="font-size:22px;font-weight:800;margin:14px 0 10px;">建議改用瀏覽器開啟</h2>'
+          + '<p style="font-size:15px;line-height:1.8;color:#cbd5e1;margin:0;">您目前在 <b style="color:#fbbf24;">' + appName + ' 內建瀏覽器</b>中開啟本頁。這類 App 內建的瀏覽器<b>上傳考卷容易中斷</b>，轉好的 <b>Word／PDF 也常常下載不了</b>。</p>'
+          + chromeBtn
+          + '<p style="font-size:15px;line-height:1.8;color:#cbd5e1;margin:' + (chromeIntent ? "0" : "14px 0 0") + ';">請' + howTo + '。<br><br>💡 用電腦開啟操作最順手。</p>'
+          + '<button type="button" id="inapp-guide-dismiss" style="margin-top:18px;background:transparent;border:1px solid #475569;color:#cbd5e1;border-radius:999px;padding:10px 18px;font-size:14px;cursor:pointer;">先在這裡繼續使用</button>'
+          + '</div>';
+        document.body.appendChild(d);
+        document.getElementById("inapp-guide-dismiss").addEventListener("click", function () {
+          try { sessionStorage.setItem("inAppGuideDismissed", "1"); } catch (e) { /* 同上 */ }
+          d.remove();
+          showBanner();
+        });
+        // 先把引導畫出來再自動叫 Chrome：就算跳轉被 App 擋下，畫面也不會停在空白
+        if (autoJump) {
+          try { sessionStorage.setItem("iabEscapeTried", "1"); } catch (e) { /* 同上 */ }
+          setTimeout(function () { location.href = chromeIntent; }, 300);
+        }
+      });
+    })();
+  </script>
   <title>考卷格式自動校正系統</title>
   <meta name="description" content="固定版面、頁數檢查、Word 與 PDF 輸出的考卷格式標準化工具。">
   <meta name="theme-color" content="#246b54">
@@ -24,7 +114,7 @@
   <meta name="twitter:title" content="考卷格式自動校正系統">
   <meta name="twitter:description" content="固定版面、頁數檢查、Word 與 PDF 輸出的考卷格式標準化工具。">
   <meta name="twitter:image" content="https://cagoooo.github.io/exam-format-app/static/assets/og-exam-format.png?v=20260706-og1">
-  <link rel="stylesheet" href="static/styles.css?v=2026.12.01-2">
+  <link rel="stylesheet" href="static/styles.css?v=2026.12.01-3">
   <script>
     window.EXAM_FORMAT_API_BASE = "https://exam-format-api-142975838924.asia-east1.run.app";
   </script>
@@ -157,11 +247,11 @@
     <div class="footer-bottom">
       <p class="site-credit">Made with <span class="site-credit__heart" aria-label="愛心">❤️</span> by
         <a href="https://cagoooo.github.io/Akai/" target="_blank" rel="noopener noreferrer" title="阿凱老師教育科技創新專區" class="site-credit__author">阿凱老師</a><span class="footer-school"><span class="footer-dot" aria-hidden="true">・</span>桃園市龍潭區石門國民小學</span></p>
-      <p class="version-tag">v2026.12.01-2</p>
+      <p class="version-tag">v2026.12.01-3</p>
     </div>
   </footer>
-  <script src="static/feedback.js?v=2026.12.01-2"></script>
-  <script src="static/app.js?v=2026.12.01-2"></script>
-  <script src="static/sw-update.js?v=2026.12.01-2"></script>
+  <script src="static/feedback.js?v=2026.12.01-3"></script>
+  <script src="static/app.js?v=2026.12.01-3"></script>
+  <script src="static/sw-update.js?v=2026.12.01-3"></script>
 </body>
 </html>
