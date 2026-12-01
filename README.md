@@ -73,6 +73,13 @@ gcloud run deploy exam-format-api --source . --region=asia-east1 --project=photo
 gcloud logging read 'resource.labels.service_name="exam-format-api" AND jsonPayload.event="convert"' --project=photopoet-ha364 --account=ipad@mail2.smes.tyc.edu.tw --limit=200 --format=json
 ```
 
+### 每日使用摘要（Google Chat）
+
+Cloud Scheduler 工作 `exam-format-daily-summary`（`asia-east1`）每天 **07:30（台北）** 以 OIDC 呼叫 `POST /tasks/daily-summary`，後端用自己的服務帳戶讀 Cloud Logging，彙整**前一天**的轉檔／分析次數、耗時、最忙時段、版面、頁數鎖定、失敗原因、被擋呼叫、老師回報與近 7 天趨勢，送到同一個 Google Chat webhook。只統計從正式網站送出的請求（測試程式不算）。
+
+- 端點只接受 `SUMMARY_INVOKER_EMAIL` 服務帳戶簽發、`aud` 等於 `SUMMARY_AUDIENCE` 的權杖，其他一律 403。
+- 手動補發某一天：`gcloud scheduler jobs run exam-format-daily-summary --location=asia-east1 --project=photopoet-ha364 --account=ipad@mail2.smes.tyc.edu.tw`（預設前一天）；指定日期可在工作的 body 帶 `{"date":"YYYY-MM-DD"}`，只看內容不發送加 `"dry_run": true`。
+
 ## 社群分享與 GitHub Pages
 
 OG 圖片位於：

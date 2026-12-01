@@ -10,9 +10,11 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -413,6 +415,8 @@ def log_usage(event: str, **fields) -> None:
     只記數字與設定（耗時、頁數、檔案大小、同時處理件數），不記檔名、教師姓名或考卷內容。
     """
     record = {"severity": "INFO", "message": f"usage {event}", "event": event}
+    # 從正式網站送來的才算老師使用；測試程式沒有 Referer，每日摘要會排除。
+    record["from_site"] = request.headers.get("Referer", "").startswith(SITE_ORIGIN + "/")
     record.update({key: value for key, value in fields.items() if value is not None})
     print(json.dumps(record, ensure_ascii=False), flush=True)
 
@@ -1622,6 +1626,200 @@ def client_error():
     lines += request_context_lines()
     send_google_chat(lines)
     return jsonify({"ok": True})
+
+
+# ===== 每日使用摘要（Cloud Scheduler 每天早上呼叫，彙整前一天的紀錄送到 Google Chat）=====
+
+SITE_ORIGIN = "https://cagoooo.github.io"
+METADATA_URL = "http://metadata.google.internal/computeMetadata/v1"
+WEEKDAY_NAMES = "一二三四五六日"
+
+
+def _metadata(path: str) -> str:
+    req = urllib.request.Request(f"{METADATA_URL}/{path}", headers={"Metadata-Flavor": "Google"})
+    with urllib.request.urlopen(req, timeout=3) as res:
+        return res.read().decode("utf-8")
+
+
+def fetch_log_entries(filter_text: str, max_pages: int = 20) -> list[dict]:
+    """用 Cloud Run 自己的服務帳戶讀 Cloud Logging（不需要另外的金鑰或套件）。"""
+    token = json.loads(_metadata("instance/service-accounts/default/token"))["access_token"]
+    project = _metadata("project/project-id")
+    entries: list[dict] = []
+    page_token = None
+    for _ in range(max_pages):
+        body = {"resourceNames": [f"projects/{project}"], "filter": filter_text, "orderBy": "timestamp asc", "pageSize": 1000}
+        if page_token:
+            body["pageToken"] = page_token
+        req = urllib.request.Request(
+            "https://logging.googleapis.com/v2/entries:list",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as res:
+            data = json.loads(res.read().decode("utf-8"))
+        entries.extend(data.get("entries", []))
+        page_token = data.get("nextPageToken")
+        if not page_token:
+            break
+    return entries
+
+
+def parse_log_time(value: str) -> datetime:
+    # Cloud Logging 的時間可能到奈秒（9 位小數），Python 只吃 6 位。
+    match = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?", value or "")
+    if not match:
+        return datetime.fromtimestamp(0, timezone.utc)
+    micro = int((match.group(2) or "0")[:6].ljust(6, "0"))
+    return datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc, microsecond=micro)
+
+
+def _log_window(start: datetime, end: datetime) -> str:
+    service = os.environ.get("K_SERVICE", "exam-format-api")
+    return (
+        f'resource.type="cloud_run_revision" AND resource.labels.service_name="{service}" '
+        f'AND timestamp>="{start.astimezone(timezone.utc).isoformat()}" AND timestamp<"{end.astimezone(timezone.utc).isoformat()}"'
+    )
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def build_daily_summary(day, fetch=fetch_log_entries) -> list[str]:
+    start = datetime(day.year, day.month, day.day, tzinfo=TAIPEI_TZ)
+    end = start + timedelta(days=1)
+    entries = fetch(_log_window(start, end) + ' AND (httpRequest.requestUrl:"/api/" OR jsonPayload.event:*)')
+    history_entries = fetch(
+        _log_window(start - timedelta(days=6), start)
+        + ' AND httpRequest.requestMethod="POST" AND httpRequest.requestUrl:"/api/convert" AND httpRequest.status=200'
+    )
+
+    requests_ = []
+    usage = []
+    for entry in entries:
+        http = entry.get("httpRequest")
+        if http:
+            path = urllib.parse.urlsplit(http.get("requestUrl", "")).path
+            if http.get("requestMethod") != "POST" or not path.startswith("/api/"):
+                continue
+            requests_.append({
+                "path": path,
+                "status": int(http.get("status") or 0),
+                "latency": float(str(http.get("latency", "0s")).rstrip("s") or 0),
+                "ip": http.get("remoteIp", ""),
+                "from_site": str(http.get("referer", "")).startswith(SITE_ORIGIN + "/"),
+                "time": parse_log_time(entry.get("timestamp", "")).astimezone(TAIPEI_TZ),
+            })
+        elif isinstance(entry.get("jsonPayload"), dict) and entry["jsonPayload"].get("event"):
+            payload = entry["jsonPayload"]
+            if payload.get("from_site"):
+                usage.append(payload)
+
+    blocked = sum(1 for r in requests_ if r["status"] == 403)
+    teacher = [r for r in requests_ if r["from_site"] and r["status"] != 403]
+    converts = [r for r in teacher if r["path"] == "/api/convert"]
+    analyzes = [r for r in teacher if r["path"] == "/api/analyze"]
+    convert_ok = [r for r in converts if r["status"] == 200]
+    feedback = sum(1 for r in teacher if r["path"] == "/api/feedback" and r["status"] == 200)
+    client_errors = sum(1 for r in teacher if r["path"] == "/api/client-error" and r["status"] == 200)
+    ips = {r["ip"] for r in teacher if r["path"] in ("/api/convert", "/api/analyze") and r["ip"]}
+
+    lines = [
+        "📊 每日使用摘要｜考卷格式自動校正系統",
+        f"📅 {day.isoformat()}（週{WEEKDAY_NAMES[day.weekday()]}，台北時間全天）",
+    ]
+    if not converts and not analyzes:
+        lines.append("😴 這一天沒有老師使用。")
+    else:
+        lines.append(f"📝 轉檔 {len(converts)} 次：成功 {len(convert_ok)}、失敗 {len(converts) - len(convert_ok)}｜分析 {len(analyzes)} 次")
+        lines.append(f"👥 不同網路位址約 {len(ips)} 個（同校老師常共用同一個）")
+        if convert_ok:
+            latencies = [r["latency"] for r in convert_ok]
+            slow = sum(1 for value in latencies if value > 20)
+            lines.append(f"⏱️ 轉檔耗時：一般 {_median(latencies):.1f} 秒｜最慢 {max(latencies):.1f} 秒｜超過 20 秒 {slow} 次")
+        hours = Counter(r["time"].hour for r in converts)
+        if hours:
+            top = "、".join(f"{hour:02d} 點 {count} 次" for hour, count in sorted(hours.items(), key=lambda item: (-item[1], item[0]))[:3])
+            lines.append(f"🕘 最忙時段：{top}")
+
+        convert_usage = [u for u in usage if u.get("event") == "convert"]
+        done = [u for u in convert_usage if u.get("ok")]
+        if done:
+            profiles = Counter(u.get("profile") for u in done)
+            profile_text = "、".join(
+                f"{PROFILES[key].label if key in PROFILES else key} {count}" for key, count in profiles.most_common()
+            )
+            lines.append(f"📐 版面：{profile_text}")
+            locked = sum(1 for u in done if u.get("target_pages"))
+            compacted = sum(1 for u in done if (u.get("compact_level") or 0) > 0)
+            old_doc = sum(1 for u in convert_usage if u.get("ext") == ".doc")
+            lines.append(f"🔒 頁數鎖定 {locked} 次（其中自動壓縮 {compacted} 次）｜舊版 .doc {old_doc} 次")
+            busy = max((u.get("busy") or 0) for u in usage)
+            lo_values = [u.get("lo_seconds") or 0 for u in done]
+            lines.append(f"🧮 同一台同時最多處理 {busy} 件｜轉檔程式一般 {_median(lo_values):.1f} 秒")
+        failures = Counter(u.get("code") or "UNKNOWN" for u in usage if not u.get("ok"))
+        if failures:
+            lines.append("❌ 失敗原因：" + "、".join(f"{code} {count}" for code, count in failures.most_common()))
+        if converts and len(convert_usage) < len(converts):
+            lines.append(f"ℹ️ 詳細統計涵蓋 {len(convert_usage)}/{len(converts)} 次轉檔（統計紀錄 2026-12-01 17:36 起才開始）。")
+
+    lines.append(f"🛡️ 被擋下的呼叫 {blocked} 次｜💬 老師回報 {feedback} 則｜⚠️ 網頁錯誤回報 {client_errors} 則")
+    per_day = Counter(parse_log_time(e.get("timestamp", "")).astimezone(TAIPEI_TZ).date() for e in history_entries
+                      if str((e.get("httpRequest") or {}).get("referer", "")).startswith(SITE_ORIGIN + "/"))
+    per_day[day] = len(convert_ok)
+    trend = "｜".join(f"{(day - timedelta(days=i)).month}/{(day - timedelta(days=i)).day} {per_day.get(day - timedelta(days=i), 0)}" for i in range(6, -1, -1))
+    lines.append(f"📈 近 7 天成功轉檔：{trend}")
+    lines.append(f"🏷️ 版本：{load_app_version()}")
+    return lines
+
+
+def summary_caller_ok() -> bool:
+    """只接受 Cloud Scheduler 以指定服務帳戶簽發、對象是本服務的 OIDC 權杖。"""
+    expected_email = os.environ.get("SUMMARY_INVOKER_EMAIL", "").strip()
+    audience = os.environ.get("SUMMARY_AUDIENCE", "").strip()
+    auth = request.headers.get("Authorization", "")
+    if not expected_email or not audience or not auth.startswith("Bearer "):
+        return False
+    if rate_limited(f"summary:{client_ip()}", 10, 600):
+        return False
+    body = urllib.parse.urlencode({"id_token": auth[7:].strip()}).encode("ascii")
+    try:
+        req = urllib.request.Request("https://oauth2.googleapis.com/tokeninfo", data=body, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as res:
+            info = json.loads(res.read().decode("utf-8"))
+    except Exception:
+        return False
+    return (
+        info.get("aud") == audience
+        and info.get("email") == expected_email
+        and str(info.get("email_verified")).lower() == "true"
+        and info.get("iss") in ("https://accounts.google.com", "accounts.google.com")
+        and int(info.get("exp") or 0) > time.time()
+    )
+
+
+@app.post("/tasks/daily-summary")
+def daily_summary_task():
+    if not summary_caller_ok():
+        return error_response("未授權。", 403, "FORBIDDEN")
+    data = request.get_json(silent=True) or {}
+    raw_date = str(data.get("date") or request.args.get("date") or "").strip()
+    try:
+        day = datetime.strptime(raw_date, "%Y-%m-%d").date() if raw_date else (datetime.now(TAIPEI_TZ) - timedelta(days=1)).date()
+    except ValueError:
+        return error_response("date 格式要是 YYYY-MM-DD。", 400, "INVALID_DATE")
+    dry_run = str(data.get("dry_run") or request.args.get("dry_run") or "") in ("1", "true")
+    try:
+        lines = build_daily_summary(day)
+    except Exception as exc:
+        notify_server_error("每日使用摘要產生失敗", "DAILY_SUMMARY_FAILED", exc)
+        return error_response("每日摘要產生失敗。", 500, "DAILY_SUMMARY_FAILED")
+    sent = False if dry_run else send_google_chat(lines)
+    return jsonify({"ok": True, "date": day.isoformat(), "sent": sent, "text": "\n".join(lines)})
 
 
 @app.errorhandler(413)
