@@ -2,6 +2,9 @@
   if (!('serviceWorker' in navigator)) return;
 
   const APP_VERSION = document.documentElement.dataset.appVersion || '';
+  // 第一次來訪時網頁原本沒有 Service Worker 控管，安裝完成接手（clients.claim）也會觸發 controllerchange；
+  // 那時候不是換版，不可以重新整理（實例：2026-12-01 晚上 332 台裝置有 217 台被多重整一次，剛選的檔案會被清掉）。
+  let hasController = !!navigator.serviceWorker.controller;
   let reloaded = false;
   let waitingWorker = null;
 
@@ -92,6 +95,11 @@
   });
 
   navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hasController) {
+      // 第一次接手：只記下來，不重新整理；之後同一頁再換版（按「重新整理」）才會重載。
+      hasController = true;
+      return;
+    }
     if (reloaded) return;
     reloaded = true;
     window.location.reload();
