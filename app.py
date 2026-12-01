@@ -9,13 +9,18 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
+import urllib.request
 import uuid
+import zipfile
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request, send_file
+from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
 from docx import Document
@@ -180,6 +185,176 @@ def error_response(message: str, status: int = 400, code: str = "REQUEST_ERROR",
     return jsonify({"ok": False, "error": message, "code": code, "details": details or []}), status
 
 
+# ---------- Google Chat 即時通知（老師回報、轉檔錯誤、前端錯誤） ----------
+# webhook 網址只放在 Cloud Run 的 Secret Manager（環境變數 GOOGLE_CHAT_WEBHOOK_URL），不進原始碼。
+
+TAIPEI_TZ = timezone(timedelta(hours=8))
+FEEDBACK_CATEGORIES = ("轉檔結果有誤", "網站出錯或卡住", "功能建議", "其他")
+CLIENT_ERROR_KINDS = {
+    "network": "連不上轉檔伺服器",
+    "timeout": "等待逾時",
+    "server": "伺服器回應異常",
+    "script": "網頁程式錯誤",
+}
+CLIENT_ACTIONS = {"analyze": "分析原始檔", "convert": "校正並輸出", "clear": "清除", "page": "瀏覽網頁", "feedback": "送出回報"}
+_notify_lock = threading.Lock()
+_rate_hits: dict[str, list[float]] = {}
+_recent_alerts: dict[str, float] = {}
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f�]")
+
+
+def clean_text(value, limit: int) -> str:
+    """去掉控制字元與亂碼符號，避免通知被塞奇怪內容；超過長度就截斷。"""
+    text = _CONTROL_CHARS.sub("", str(value or "")).strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def client_ip() -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    return (forwarded.split(",")[0].strip() if forwarded else "") or (request.remote_addr or "")
+
+
+def mask_ip(ip: str) -> str:
+    if "." in ip:
+        parts = ip.split(".")
+        return ".".join(parts[:2] + ["*", "*"]) if len(parts) == 4 else "未知"
+    if ":" in ip:
+        return ":".join(ip.split(":")[:2]) + ":*"
+    return "未知"
+
+
+def short_user_agent(ua: str) -> str:
+    ua = ua or ""
+    browser = next(
+        (name for key, name in (("Line/", "LINE 內建瀏覽器"), ("FBAN", "Facebook 內建瀏覽器"), ("FBAV", "Facebook 內建瀏覽器"),
+                                ("Edg/", "Edge"), ("OPR/", "Opera"), ("SamsungBrowser", "Samsung 瀏覽器"), ("Firefox/", "Firefox"),
+                                ("CriOS", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari")) if key in ua),
+        "其他瀏覽器",
+    )
+    system = next(
+        (name for key, name in (("iPad", "iPad"), ("iPhone", "iPhone"), ("Android", "Android"), ("Windows", "Windows"),
+                                ("Mac OS X", "Mac"), ("CrOS", "Chromebook"), ("Linux", "Linux")) if key in ua),
+        "未知系統",
+    )
+    return f"{browser} / {system}"
+
+
+def rate_limited(key: str, limit: int, window_seconds: int) -> bool:
+    now = time.time()
+    with _notify_lock:
+        hits = [t for t in _rate_hits.get(key, []) if now - t < window_seconds]
+        if len(hits) >= limit:
+            _rate_hits[key] = hits
+            return True
+        hits.append(now)
+        _rate_hits[key] = hits
+        if len(_rate_hits) > 2000:
+            _rate_hits.clear()
+    return False
+
+
+def recently_alerted(key: str, window_seconds: int = 600) -> bool:
+    """同一個錯誤 10 分鐘內只通知一次，避免一直洗版。"""
+    now = time.time()
+    with _notify_lock:
+        last = _recent_alerts.get(key)
+        if last and now - last < window_seconds:
+            return True
+        _recent_alerts[key] = now
+        if len(_recent_alerts) > 2000:
+            _recent_alerts.clear()
+    return False
+
+
+def taipei_now() -> str:
+    return datetime.now(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def send_google_chat(lines: list[str]) -> bool:
+    webhook = os.environ.get("GOOGLE_CHAT_WEBHOOK_URL", "").strip()
+    if not webhook.startswith("https://chat.googleapis.com/"):
+        app.logger.warning("Google Chat webhook 未設定，通知只寫入紀錄：%s", " | ".join(lines)[:500])
+        return False
+    body = json.dumps({"text": "\n".join(lines)[:3800]}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(webhook, data=body, headers={"Content-Type": "application/json; charset=UTF-8"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=3) as res:
+            return 200 <= res.status < 300
+    except Exception as exc:  # 通知失敗不能影響老師轉檔
+        app.logger.warning("Google Chat 通知失敗：%s", exc)
+        return False
+
+
+def request_context_lines() -> list[str]:
+    return [
+        f"🕒 時間：{taipei_now()}（台北）",
+        f"🏷️ 版本：{load_app_version()}",
+        f"🌐 來源：{mask_ip(client_ip())}｜{short_user_agent(request.headers.get('User-Agent', ''))}",
+    ]
+
+
+def upload_context_lines(file, elapsed: float | None = None) -> list[str]:
+    lines = []
+    if file is not None and file.filename:
+        size = request.content_length or 0
+        size_text = f"{size / 1024 / 1024:.1f} MB" if size >= 1024 * 1024 else f"{max(1, round(size / 1024))} KB"
+        lines.append(f"📄 檔名：{clean_text(file.filename, 80)}（約 {size_text}）")
+    profile_key = request.form.get("profile", "")
+    profile = PROFILES.get(profile_key)
+    lines.append(f"📐 版面：{profile.label if profile else '未指定'}｜目標頁數：{clean_text(request.form.get('target_pages', ''), 4) or '不限'}")
+    if elapsed is not None:
+        lines.append(f"⏱️ 耗時：{elapsed:.1f} 秒")
+    return lines
+
+
+_PATH_PATTERN = re.compile(r"(?:[A-Za-z]:\\|/(?:tmp|app|usr|home|var|opt)/)(?:[^\s'\"\\/]+[\\/])*([^\s'\"\\/]+)")
+ERROR_HINTS = (
+    (("PackageNotFoundError", "BadZipFile", "File is not a zip file"), "檔案不是真正的 .docx（可能是舊版 .doc、WPS 或其他格式改了副檔名，或檔案已損毀）。"),
+    (("TimeoutExpired", "轉檔逾時"), "LibreOffice 處理太久，常見原因是圖片很多或很大。"),
+    (("MemoryError", "Killed", "memory"), "伺服器記憶體不足，可能是檔案太大或同時太多人轉檔。"),
+    (("password", "encrypt", "加密"), "檔案可能設了密碼保護。"),
+    (("LibreOffice",), "LibreOffice 轉檔失敗，檔案格式可能較特殊。"),
+)
+
+
+def hide_paths(text: str) -> str:
+    """錯誤訊息裡的伺服器路徑只留檔名，避免通知裡出現內部資料夾結構。"""
+    return _PATH_PATTERN.sub(lambda m: m.group(1), text)
+
+
+def error_hint(text: str) -> str:
+    lowered = text.lower()
+    for keys, hint in ERROR_HINTS:
+        if any(key.lower() in lowered for key in keys):
+            return hint
+    return ""
+
+
+def short_traceback(exc: BaseException) -> str:
+    frames = traceback.extract_tb(exc.__traceback__)
+    where = ""
+    if frames:
+        last = frames[-1]
+        where = f"（{Path(last.filename).name}:{last.lineno} {last.name}）"
+    return clean_text(hide_paths(f"{type(exc).__name__}: {exc}") + where, 600)
+
+
+def notify_server_error(title: str, code: str, exc: BaseException | None = None, detail: str = "", file=None, elapsed: float | None = None) -> None:
+    detail = detail or (short_traceback(exc) if exc else "")
+    if exc is not None:
+        app.logger.error("%s %s\n%s", code, detail, "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-4000:])
+    key = f"{code}|{detail[:120]}|{getattr(file, 'filename', '')}"
+    if recently_alerted(key):
+        return
+    hint = error_hint(detail)
+    send_google_chat(
+        [f"🔴 *{title}｜{APP_TITLE}*", f"🧩 錯誤代碼：{code}", f"🔍 細節：{detail or '（無）'}"]
+        + ([f"💡 可能原因：{hint}"] if hint else [])
+        + upload_context_lines(file, elapsed)
+        + request_context_lines()
+    )
+
+
 def allowed_file(filename: str) -> bool:
     return Path(filename).suffix.lower() in ALLOWED_EXT
 
@@ -311,6 +486,39 @@ def paragraph_runs(paragraph: Paragraph) -> list[dict]:
                     }
                 )
     return runs
+
+
+def looks_like_word_family(path: Path) -> bool:
+    """用檔頭判斷是不是 LibreOffice 能正確讀的文書格式，避免把真正壞掉的檔案當純文字硬轉。"""
+    with path.open("rb") as handle:
+        head = handle.read(512)
+    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):  # 舊版 Word / WPS（OLE 複合文件）
+        return True
+    if head.startswith(b"{\\rtf"):  # RTF
+        return True
+    if zipfile.is_zipfile(path):  # ODT 等其他文書壓縮格式
+        return True
+    lowered = head.lstrip(b"\xef\xbb\xbf \r\n\t").lower()
+    return lowered.startswith((b"<html", b"<!doctype html", b"<?xml", b"mime-version"))  # Word 另存的網頁格式 .doc
+
+
+def prepare_source(path: Path) -> Path:
+    """回傳可讀取的 .docx：.doc 先轉檔；副檔名是 .docx 但內容其實是舊版 .doc／RTF 時，也交給 LibreOffice 轉成真正的 .docx。"""
+    if path.suffix.lower() == ".doc":
+        return convert_doc_to_docx(path)
+    try:
+        Document(str(path))
+        return path
+    except Exception as exc:
+        if not looks_like_word_family(path):
+            raise RuntimeError(f"檔案不是有效的 Word 文件，可能已損毀或只是改了副檔名（{type(exc).__name__}）。") from exc
+        # 副檔名是 .docx，內容卻是舊版 .doc／RTF／網頁格式 Word／其他文書壓縮檔 → 改名成 .doc 讓 LibreOffice 依內容判斷格式。
+        legacy = path.with_name(f"{path.stem}-legacy.doc")
+        shutil.copyfile(path, legacy)
+        try:
+            return convert_doc_to_docx(legacy)
+        except Exception as convert_exc:
+            raise RuntimeError(f"無法讀取這個 Word 檔：{type(exc).__name__}；LibreOffice 也無法轉換（{convert_exc}）") from exc
 
 
 def iter_docx_blocks(path: Path) -> list[dict]:
@@ -992,7 +1200,7 @@ def build_report(profile: ExamProfile, stats: dict, pdf_pages: int | None, targe
 
 
 def build_exam_docx(source: Path, output: Path, profile: ExamProfile, form: dict, compact_level: int = 0, base_profile: ExamProfile | None = None) -> dict:
-    source_for_read = convert_doc_to_docx(source) if source.suffix.lower() == ".doc" else source
+    source_for_read = prepare_source(source)
     blocks = iter_docx_blocks(source_for_read)
     document = Document()
     set_document_defaults(document, profile)
@@ -1018,8 +1226,7 @@ def build_with_page_check(source: Path, output: Path, profile: ExamProfile, form
     last_error = None
     max_level = 3 if target_pages else 0
     # .doc 只轉一次 .docx，壓縮重試時不必每一級都再轉檔。
-    if source.suffix.lower() == ".doc":
-        source = convert_doc_to_docx(source)
+    source = prepare_source(source)
     for level in range(max_level + 1):
         candidate_profile = compact_profile(profile, level)
         stats = build_exam_docx(source, output, candidate_profile, form, level, profile)
@@ -1084,12 +1291,13 @@ def analyze():
     ensure_work_dirs()
     file = request.files.get("file")
     if not file or not allowed_file(file.filename):
+        notify_invalid_upload(file)
         return error_response("請上傳 .doc 或 .docx 檔案。", 400, "INVALID_FILE")
     job_id, upload_dir, generated_dir = create_job_dirs()
     upload_path = upload_dir / safe_upload_name(file.filename)
     file.save(upload_path)
     try:
-        read_path = convert_doc_to_docx(upload_path) if upload_path.suffix.lower() == ".doc" else upload_path
+        read_path = prepare_source(upload_path)
         blocks = iter_docx_blocks(read_path)
         preview = preview_blocks(blocks)
         profile_key = request.form.get("profile", "b4-horizontal")
@@ -1107,6 +1315,7 @@ def analyze():
             }
         )
     except Exception as exc:
+        notify_server_error("分析原始檔失敗", "ANALYZE_FAILED", exc, file=file)
         return error_response("分析失敗，請確認 Word 檔沒有加密或損毀。", 400, "ANALYZE_FAILED", [str(exc)])
     finally:
         # 分析不需要留下任何檔案，回應後立即刪除。
@@ -1123,6 +1332,7 @@ def convert():
     if profile_key not in PROFILES:
         return error_response("找不到指定的格式設定，請重新選擇 B4/A4 或直式/橫式模板。", 400, "INVALID_PROFILE")
     if not file or not allowed_file(file.filename):
+        notify_invalid_upload(file)
         return error_response("請上傳 .doc 或 .docx 檔案。", 400, "INVALID_FILE")
 
     job_id, upload_dir, generated_dir = create_job_dirs()
@@ -1138,6 +1348,7 @@ def convert():
         result = build_with_page_check(upload_path, output_path, PROFILES[profile_key], request.form, target_pages)
     except Exception as exc:
         remove_job(job_id)
+        notify_server_error("轉檔失敗", "CONVERT_FAILED", exc, file=file, elapsed=time.time() - started)
         return error_response("轉換失敗。請確認檔案沒有加密、損毀，或嘗試先移除大型圖片後再上傳。", 400, "CONVERT_FAILED", [str(exc)])
     finally:
         # 原始上傳檔用完就刪，不在伺服器留存考卷。
@@ -1157,6 +1368,12 @@ def convert():
         "report": result["report"],
         "elapsed_seconds": round(time.time() - started, 1),
     }
+    if result["warnings"]:
+        # 轉檔有完成，但 PDF 匯出或頁數檢查出問題：老師拿得到 Word，仍通知我們追查。
+        notify_server_error(
+            "轉檔完成但 PDF 檢查失敗", "PDF_EXPORT_FAILED", detail=clean_text("；".join(result["warnings"]), 600),
+            file=file, elapsed=time.time() - started,
+        )
     inline = build_inline_files(output_path, result.get("pdf_path"))
     if inline:
         # 檔案已隨回應送到老師瀏覽器，伺服器端立即刪除，下載不會再因為換機器或過期而失敗。
@@ -1219,6 +1436,106 @@ def clear_generated():
 @app.get("/api/health")
 def health():
     return jsonify({"ok": True, "version": load_app_version(), "libreoffice": bool(find_soffice())})
+
+
+def notify_invalid_upload(file) -> None:
+    name = clean_text(getattr(file, "filename", "") or "（沒有檔案）", 80)
+    if rate_limited(f"invalid:{client_ip()}", 3, 600) or recently_alerted(f"invalid|{name}"):
+        return
+    send_google_chat(
+        [f"⚠️ *上傳格式不符｜{APP_TITLE}*", f"📄 檔名：{name}", "💡 老師上傳的不是 .doc / .docx，可能需要教學提醒。"]
+        + request_context_lines()
+    )
+
+
+def read_json_body() -> dict:
+    data = request.get_json(force=True, silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+@app.post("/api/feedback")
+def feedback():
+    data = read_json_body()
+    if clean_text(data.get("website"), 50):
+        # 機器人才會填的隱藏欄位，直接假裝成功。
+        return jsonify({"ok": True})
+    category = data.get("category") if data.get("category") in FEEDBACK_CATEGORIES else "其他"
+    message = clean_text(data.get("message"), 1000)
+    if len(message) < 2:
+        return error_response("請寫一下遇到的狀況，至少 2 個字。", 400, "FEEDBACK_EMPTY")
+    if rate_limited(f"feedback:{client_ip()}", 5, 600):
+        return error_response("回報太頻繁了，請 10 分鐘後再試，或直接聯繫阿凱老師。", 429, "FEEDBACK_RATE_LIMITED")
+    contact = clean_text(data.get("contact"), 100)
+    context = data.get("context") if isinstance(data.get("context"), dict) else {}
+    lines = [
+        f"📣 *老師回報問題｜{APP_TITLE}*",
+        f"🗂️ 類型：{category}",
+        f"💬 內容：{message}",
+        f"🙋 聯絡方式：{contact or '（未填）'}",
+    ]
+    if context:
+        tech = [
+            f"頁面版本 {clean_text(context.get('version'), 30) or '未知'}",
+            f"版面 {clean_text(context.get('profile'), 30) or '未選'}",
+            f"選擇檔案 {clean_text(context.get('file'), 80) or '無'}",
+        ]
+        lines.append("🧰 技術資訊：" + "｜".join(tech))
+        status_text = clean_text(context.get("status"), 200)
+        if status_text:
+            lines.append(f"📟 畫面狀態：{status_text}")
+        last_error = clean_text(context.get("last_error"), 400)
+        if last_error:
+            lines.append(f"🧯 最近錯誤：{last_error}")
+    else:
+        lines.append("🧰 技術資訊：老師選擇不附上")
+    lines += request_context_lines()
+    delivered = send_google_chat(lines)
+    return jsonify({"ok": True, "delivered": delivered})
+
+
+@app.post("/api/client-error")
+def client_error():
+    data = read_json_body()
+    kind = data.get("kind") if data.get("kind") in CLIENT_ERROR_KINDS else None
+    if not kind:
+        return error_response("未知的錯誤類型。", 400, "CLIENT_ERROR_INVALID")
+    message = clean_text(data.get("message"), 400) or "（沒有訊息）"
+    if rate_limited(f"client-error:{client_ip()}", 10, 600) or recently_alerted(f"client|{kind}|{message[:120]}"):
+        return jsonify({"ok": True, "skipped": True})
+    action = CLIENT_ACTIONS.get(data.get("action"), "其他操作")
+    lines = [
+        f"🟠 *網頁端錯誤｜{APP_TITLE}*",
+        f"🧩 類型：{CLIENT_ERROR_KINDS[kind]}（{action}）",
+        f"🔍 細節：{message}",
+    ]
+    status = clean_text(data.get("status"), 10)
+    if status:
+        lines.append(f"📡 HTTP 狀態：{status}")
+    where = clean_text(data.get("source"), 160)
+    if where:
+        lines.append(f"📍 位置：{where}")
+    file_name = clean_text(data.get("file"), 80)
+    if file_name:
+        lines.append(f"📄 檔名：{file_name}")
+    if data.get("delayed"):
+        lines.append("📨 這筆是網路恢復後補送的（發生當下連不上伺服器）。")
+    lines.append(f"🏷️ 頁面版本：{clean_text(data.get('version'), 30) or '未知'}")
+    lines += request_context_lines()
+    send_google_chat(lines)
+    return jsonify({"ok": True})
+
+
+@app.errorhandler(413)
+def too_large(_error):
+    return error_response("檔案超過 25MB 上限，請先壓縮圖片或分成兩份後再上傳。", 413, "FILE_TOO_LARGE")
+
+
+@app.errorhandler(Exception)
+def unexpected_error(exc):
+    if isinstance(exc, HTTPException):
+        return exc
+    notify_server_error("伺服器未預期錯誤", "UNEXPECTED_ERROR", exc, file=request.files.get("file") if request.files else None)
+    return error_response("系統發生未預期的錯誤，我們已收到通知，請稍後再試。", 500, "UNEXPECTED_ERROR")
 
 
 if __name__ == "__main__":

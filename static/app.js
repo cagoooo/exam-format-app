@@ -87,10 +87,11 @@ async function fetchWithTimeout(url, options = {}) {
   try {
     return await fetch(url, { ...options, signal: controller.signal });
   } catch (error) {
-    if (error.name === "AbortError") {
-      throw new Error("線上轉換等待逾時。檔案可能太大或圖片太多，請稍後再試，或先壓縮圖片後重新上傳。");
-    }
-    throw new Error("連不上轉換伺服器，請確認網路連線後再試一次。");
+    const wrapped = error.name === "AbortError"
+      ? new Error("線上轉換等待逾時。檔案可能太大或圖片太多，請稍後再試，或先壓縮圖片後重新上傳。")
+      : new Error("連不上轉換伺服器，請確認網路連線後再試一次。");
+    wrapped.kind = error.name === "AbortError" ? "timeout" : "network";
+    throw wrapped;
   } finally {
     clearTimeout(timeout);
   }
@@ -102,6 +103,22 @@ async function readJsonResponse(res) {
   } catch {
     if (res.status === 413) return { error: "檔案超過 25MB 上限，請先壓縮圖片或分成兩份後再上傳。" };
     return { error: "伺服器回應格式不正確，請稍後再試。" };
+  }
+}
+
+const HELP_HINT = "若一直失敗，可按右下角「💬 回報問題」告訴我們。";
+
+// 失敗時通知開發者：後端已自己通知的錯誤只記錄；連不上、逾時、閘道錯誤等後端看不到的，由網頁回報。
+function reportFailure(action, { error, res, json } = {}) {
+  const feedback = window.ExamFeedback;
+  if (!feedback) return;
+  const file = fileInput.files[0]?.name || "";
+  if (error) {
+    feedback.reportError({ kind: error.kind || "network", action, message: error.message, file });
+  } else if (res && !json?.code) {
+    feedback.reportError({ kind: "server", action, message: json?.error || "伺服器回應異常", status: res.status, file });
+  } else {
+    feedback.recordError(`${json?.error || ""} ${(json?.details || []).join(" ")}`.trim());
   }
 }
 
@@ -254,14 +271,16 @@ analyzeBtn.addEventListener("click", async () => {
   } catch (error) {
     stop();
     setBusy(false);
-    setStatus(error.message || "分析失敗。", "error");
+    setStatus(`${error.message || "分析失敗。"}${HELP_HINT}`, "error");
+    reportFailure("analyze", { error });
     return;
   }
   stop();
   setBusy(false);
   if (!res.ok) {
-    setStatus(json.error || "分析失敗。", "error");
+    setStatus(`${json.error || "分析失敗。"}${HELP_HINT}`, "error");
     showDetails(json.details);
+    reportFailure("analyze", { res, json });
     return;
   }
   setStatus(`分析完成：共讀到 ${json.blocks} 個內容區塊。`, "ok");
@@ -292,14 +311,16 @@ form.addEventListener("submit", async (event) => {
   } catch (error) {
     stop();
     setBusy(false);
-    setStatus(error.message || "轉換失敗。", "error");
+    setStatus(`${error.message || "轉換失敗。"}${HELP_HINT}`, "error");
+    reportFailure("convert", { error });
     return;
   }
   stop();
   setBusy(false);
   if (!res.ok) {
-    setStatus(json.error || "轉換失敗。", "error");
+    setStatus(`${json.error || "轉換失敗。"}${HELP_HINT}`, "error");
     showDetails(json.details);
+    reportFailure("convert", { res, json });
     return;
   }
   lastJobId = json.job_id || "";

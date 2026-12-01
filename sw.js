@@ -1,9 +1,10 @@
-const BUILD_VERSION = '2026.12.01-1';
+const BUILD_VERSION = '2026.12.01-2';
 const CACHE_NAME = `exam-format-app-${BUILD_VERSION}`;
 const PRECACHE = [
   './',
   './static/styles.css',
   './static/app.js',
+  './static/feedback.js',
   './static/manifest.webmanifest',
   './static/assets/favicon.svg',
   './static/assets/favicon.ico',
