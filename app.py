@@ -1258,6 +1258,8 @@ def page_overflow_advice(profile: ExamProfile, pdf_pages: int, target_pages: int
     lines.append(f"建議：把目標頁數改成 {pdf_pages} 頁，系統會用最少的壓縮排成 {pdf_pages} 頁、字比較大")
     if profile.key.startswith("a4"):
         lines.append("建議：改用 B4 版面，同樣內容需要的頁數通常比較少")
+    elif profile.key.startswith("b4"):
+        lines.append("建議：學校能印 A3 的話，改用 A3 版面，同樣內容需要的頁數通常比較少")
     return lines
 
 
@@ -1534,7 +1536,7 @@ def convert():
     file = request.files.get("file")
     profile_key = request.form.get("profile", "b4-horizontal")
     if profile_key not in PROFILES:
-        return error_response("找不到指定的格式設定，請重新選擇 B4/A4 或直式/橫式模板。", 400, "INVALID_PROFILE")
+        return error_response("找不到指定的格式設定，請重新選擇 A3/B4/A4 或直式/橫式模板。", 400, "INVALID_PROFILE")
     if not file or not allowed_file(file.filename):
         notify_invalid_upload(file)
         return error_response("請上傳 .doc 或 .docx 檔案。", 400, "INVALID_FILE")

@@ -62,5 +62,37 @@
     "line_spacing": 15,
     "table_font_size": 9,
     "font": "標楷體"
+  },
+  "a3-horizontal": {
+    "label": "A3 橫式雙欄",
+    "width": 16838,
+    "height": 23811,
+    "margins": { "top": 539, "right": 748, "bottom": 788, "left": 902 },
+    "columns": 2,
+    "column_space": 425,
+    "column_separator": true,
+    "header_footer": [851, 992],
+    "title_size": 16,
+    "body_size": 11,
+    "question_size": 11,
+    "line_spacing": 15,
+    "table_font_size": 9,
+    "font": "標楷體"
+  },
+  "a3-vertical": {
+    "label": "A3 直式雙欄",
+    "width": 16838,
+    "height": 23811,
+    "margins": { "top": 850, "right": 850, "bottom": 850, "left": 850 },
+    "columns": 2,
+    "column_space": 425,
+    "column_separator": true,
+    "header_footer": [851, 567],
+    "title_size": 16,
+    "body_size": 11,
+    "question_size": 11,
+    "line_spacing": 15,
+    "table_font_size": 9,
+    "font": "標楷體"
   }
 }
