@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -426,24 +427,42 @@ def log_usage(event: str, **fields) -> None:
     print(json.dumps(record, ensure_ascii=False), flush=True)
 
 
+# LibreOffice 設定檔夾「輪流借用」：第一次用一個新設定檔夾要多花好幾秒建立。
+# 用「最後還回來的先借出」（LIFO），剛用過、已經熱好的那一份會優先給下一位老師；
+# 暖機（/api/warmup）熱好的也是這一份。數量等於 gunicorn 執行緒數，同時轉檔不會共用同一份而卡住。
+LO_PROFILE_SLOTS = 4
+_LO_PROFILE_POOL: "queue.LifoQueue[int]" = queue.LifoQueue()
+for _slot in reversed(range(LO_PROFILE_SLOTS)):
+    _LO_PROFILE_POOL.put(_slot)
+_LAST_LO_RUN = {"at": 0.0}
+
+
 def convert_with_libreoffice(path: Path, target_ext: str) -> Path:
     lo_started = time.time()
     try:
-        return _convert_with_libreoffice(path, target_ext)
+        slot = _LO_PROFILE_POOL.get(timeout=150)
+    except queue.Empty:
+        slot = None
+    try:
+        return _convert_with_libreoffice(path, target_ext, slot)
     finally:
+        if slot is not None:
+            _LO_PROFILE_POOL.put(slot)
+        _LAST_LO_RUN["at"] = time.time()
         _LO_TIMER.seconds = getattr(_LO_TIMER, "seconds", 0.0) + (time.time() - lo_started)
         _LO_TIMER.runs = getattr(_LO_TIMER, "runs", 0) + 1
 
 
-def _convert_with_libreoffice(path: Path, target_ext: str) -> Path:
+def _convert_with_libreoffice(path: Path, target_ext: str, slot: int | None = None) -> Path:
     soffice = find_soffice()
     if not soffice:
         raise RuntimeError("線上轉檔需要 LibreOffice；目前執行環境找不到 soffice/libreoffice。")
 
     out_dir = path.parent
     before = {p.name for p in out_dir.glob(f"*{target_ext}")}
-    # 每個執行緒用自己的 LibreOffice 設定檔夾，避免多位老師同時轉檔時互相卡住或沒產出檔案。
-    profile_dir = Path(tempfile.gettempdir()) / f"exam-format-lo-profile-{threading.get_ident()}"
+    # 同時轉檔的每一件各用一份 LibreOffice 設定檔夾，避免多位老師同時轉檔時互相卡住或沒產出檔案。
+    profile_name = f"slot{slot}" if slot is not None else f"thread{threading.get_ident()}"
+    profile_dir = Path(tempfile.gettempdir()) / f"exam-format-lo-profile-{profile_name}"
     try:
         subprocess.run(
             [
@@ -1230,7 +1249,19 @@ def build_adjustment_summary(base_profile: ExamProfile, profile: ExamProfile, st
     return summary
 
 
-def build_report(profile: ExamProfile, stats: dict, pdf_pages: int | None, target_pages: int | None, compact_level: int) -> list[str]:
+def page_overflow_advice(profile: ExamProfile, pdf_pages: int, target_pages: int, page_fit: dict | None) -> list[str]:
+    fill = (page_fit or {}).get("last_page_fill")
+    fill_text = f"，最後一頁約用了 {round(fill * 10)} 成" if fill is not None else ""
+    lines = [f"目標頁數：已用最大壓縮仍放不進 {target_pages} 頁，最少需要 {pdf_pages} 頁{fill_text}"]
+    if fill is not None and fill <= 0.3 and pdf_pages == target_pages + 1:
+        lines.append("建議：最後一頁只多一點點，刪掉一兩題或縮小一張圖，就可能放進目標頁數")
+    lines.append(f"建議：把目標頁數改成 {pdf_pages} 頁，系統會用最少的壓縮排成 {pdf_pages} 頁、字比較大")
+    if profile.key.startswith("a4"):
+        lines.append("建議：改用 B4 版面，同樣內容需要的頁數通常比較少")
+    return lines
+
+
+def build_report(profile: ExamProfile, stats: dict, pdf_pages: int | None, target_pages: int | None, compact_level: int, page_fit: dict | None = None) -> list[str]:
     report = [
         f"套用模板：{profile.label}",
         f"頁面尺寸：{profile.width} x {profile.height} twips",
@@ -1243,11 +1274,11 @@ def build_report(profile: ExamProfile, stats: dict, pdf_pages: int | None, targe
         report.append(f"PDF 頁數：{pdf_pages} 頁")
     if target_pages:
         if pdf_pages is None:
-            report.append("兩頁鎖定：未執行，因為 PDF 匯出失敗")
+            report.append("頁數鎖定：未執行，因為 PDF 匯出失敗")
         elif pdf_pages <= target_pages:
             report.append(f"目標頁數：已符合 {target_pages} 頁以內")
         else:
-            report.append(f"目標頁數：仍超過 {target_pages} 頁，建議檢查表格、圖片或長題組")
+            report.extend(page_overflow_advice(profile, pdf_pages, target_pages, page_fit))
     if compact_level:
         report.append(f"自動壓縮：已套用第 {compact_level} 級壓縮")
     adjustments = stats.get("adjustments") or []
@@ -1284,35 +1315,138 @@ def build_exam_docx(source: Path, output: Path, profile: ExamProfile, form: dict
     return stats
 
 
+# 第 0 級超出不多（最後一頁只多一點點）時由輕到重試；超出很多時先試最重的第 3 級，
+# 第 3 級也放不下就直接告訴老師最少幾頁，不再白跑第 1、2 級（實例：鎖 2 頁、原本 4 頁，舊做法跑 4 遍 25 秒）。
+MAX_COMPACT_LEVEL = 3
+SMALL_OVERFLOW_PAGES = 0.35
+
+
+def estimate_last_page_fill(pdf_path: Path) -> float | None:
+    """估計最後一頁大約用了幾成（0～1）：以文字與圖片所占面積，對照其他頁的中位數。只是概估。"""
+    try:
+        import fitz  # type: ignore
+
+        def used_area(page) -> float:
+            total = 0.0
+            for block in page.get_text("blocks"):
+                x0, y0, x1, y1 = block[:4]
+                total += max(0.0, x1 - x0) * max(0.0, y1 - y0)
+            for image in page.get_image_info():
+                x0, y0, x1, y1 = image["bbox"]
+                total += max(0.0, x1 - x0) * max(0.0, y1 - y0)
+            return total
+
+        with fitz.open(str(pdf_path)) as doc:
+            if doc.page_count == 0:
+                return None
+            last = used_area(doc[doc.page_count - 1])
+            if doc.page_count >= 2:
+                others = sorted(used_area(doc[i]) for i in range(doc.page_count - 1))
+                reference = others[len(others) // 2]
+            else:
+                rect = doc[0].rect
+                reference = rect.width * rect.height * 0.75
+            if reference <= 0:
+                return None
+            return max(0.05, min(1.0, last / reference))
+    except Exception:
+        return None
+
+
+def build_page_candidate(source: Path, output: Path, profile: ExamProfile, form: dict, level: int) -> dict:
+    """在獨立資料夾產生某一級壓縮的 Word 與 PDF，方便跳級嘗試後挑最適合的一份。"""
+    folder = output.parent / f".level{level}"
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True, exist_ok=True)
+    candidate_profile = compact_profile(profile, level)
+    docx_path = folder / output.name
+    stats = build_exam_docx(source, docx_path, candidate_profile, form, level, profile)
+    pdf_path = None
+    pdf_pages = None
+    error = None
+    try:
+        pdf_path = export_docx_to_pdf(docx_path)
+        pdf_pages = count_pdf_pages(pdf_path)
+    except Exception as exc:
+        error = str(exc)
+    return {
+        "level": level, "profile": candidate_profile, "stats": stats, "folder": folder,
+        "docx": docx_path, "pdf": pdf_path, "pdf_pages": pdf_pages, "error": error,
+    }
+
+
+def page_levels_to_try(first: dict, target_pages: int) -> list[int]:
+    fill = estimate_last_page_fill(first["pdf"]) if first["pdf"] else None
+    overflow = (first["pdf_pages"] - target_pages - 1) + (fill if fill is not None else 1.0)
+    if overflow <= SMALL_OVERFLOW_PAGES:
+        return list(range(1, MAX_COMPACT_LEVEL + 1))
+    return list(range(MAX_COMPACT_LEVEL, 0, -1))
+
+
+def choose_page_candidate(source: Path, output: Path, profile: ExamProfile, form: dict, target_pages: int | None) -> tuple[dict, list[dict]]:
+    def fits(candidate: dict) -> bool:
+        return candidate["pdf_pages"] is not None and candidate["pdf_pages"] <= target_pages
+
+    first = build_page_candidate(source, output, profile, form, 0)
+    tried = [first]
+    if not target_pages or first["pdf_pages"] is None or fits(first):
+        return first, tried
+    order = page_levels_to_try(first, target_pages)
+    if order[0] == 1:
+        # 由輕到重：第一個放得下的就是壓縮最少的。
+        for level in order:
+            candidate = build_page_candidate(source, output, profile, form, level)
+            tried.append(candidate)
+            if fits(candidate) or candidate["pdf_pages"] is None:
+                return candidate, tried
+        return tried[-1], tried
+    # 由重到輕：第 3 級放不下就停；放得下再往輕的試，選「還放得下」裡壓縮最少的。
+    best = None
+    for level in order:
+        candidate = build_page_candidate(source, output, profile, form, level)
+        tried.append(candidate)
+        if candidate["pdf_pages"] is None:
+            return best or candidate, tried
+        if not fits(candidate):
+            break
+        best = candidate
+    return best or tried[-1], tried
+
+
 def build_with_page_check(source: Path, output: Path, profile: ExamProfile, form: dict, target_pages: int | None = None) -> dict:
-    last_error = None
-    max_level = 3 if target_pages else 0
     # .doc 只轉一次 .docx，壓縮重試時不必每一級都再轉檔。
     source = prepare_source(source)
-    for level in range(max_level + 1):
-        candidate_profile = compact_profile(profile, level)
-        stats = build_exam_docx(source, output, candidate_profile, form, level, profile)
+    try:
+        chosen, tried = choose_page_candidate(source, output, profile, form, target_pages)
+        shutil.move(str(chosen["docx"]), str(output))
         pdf_path = None
-        pdf_pages = None
-        preview_path = None
-        try:
-            pdf_path = export_docx_to_pdf(output)
-            pdf_pages = count_pdf_pages(pdf_path)
-            preview_path = render_pdf_preview(pdf_path)
-        except Exception as exc:
-            last_error = str(exc)
-        if not target_pages or pdf_pages is None or pdf_pages <= target_pages or level == max_level:
-            return {
-                "stats": stats,
-                "pdf": pdf_path.name if pdf_path else None,
-                "pdf_pages": pdf_pages,
-                "preview": preview_path.name if preview_path else None,
-                "pdf_path": pdf_path,
-                "compact_level": level,
-                "warnings": [last_error] if last_error else [],
-                "report": build_report(candidate_profile, stats, pdf_pages, target_pages, level),
-            }
-    raise RuntimeError("無法完成轉換。")
+        if chosen["pdf"] and chosen["pdf"].exists():
+            pdf_path = output.with_suffix(".pdf")
+            shutil.move(str(chosen["pdf"]), str(pdf_path))
+    finally:
+        for folder in output.parent.glob(".level*"):
+            shutil.rmtree(folder, ignore_errors=True)
+    preview_path = render_pdf_preview(pdf_path) if pdf_path else None
+    pdf_pages = chosen["pdf_pages"]
+    page_fit = None
+    if target_pages and pdf_pages is not None:
+        page_fit = {"target": target_pages, "fits": pdf_pages <= target_pages, "levels_tried": [c["level"] for c in tried]}
+        if not page_fit["fits"]:
+            page_fit["min_pages"] = pdf_pages
+            fill = estimate_last_page_fill(pdf_path) if pdf_path else None
+            if fill is not None:
+                page_fit["last_page_fill"] = round(fill, 2)
+    return {
+        "stats": chosen["stats"],
+        "pdf": pdf_path.name if pdf_path else None,
+        "pdf_pages": pdf_pages,
+        "preview": preview_path.name if preview_path else None,
+        "pdf_path": pdf_path,
+        "compact_level": chosen["level"],
+        "warnings": [chosen["error"]] if chosen["error"] else [],
+        "page_fit": page_fit,
+        "report": build_report(chosen["profile"], chosen["stats"], pdf_pages, target_pages, chosen["level"], page_fit),
+    }
 
 
 @app.get("/")
@@ -1446,6 +1580,7 @@ def convert():
         "stats": result["stats"],
         "pdf_pages": result["pdf_pages"],
         "compact_level": result["compact_level"],
+        "page_fit": result["page_fit"],
         "warnings": result["warnings"],
         "report": result["report"],
         "elapsed_seconds": round(time.time() - started, 1),
@@ -1469,8 +1604,9 @@ def convert():
     finally:
         track_active("convert", -1)
     stats = result["stats"]
+    page_fit = result["page_fit"] or {}
     log_usage(
-        "convert", ok=True, elapsed=round(time.time() - started, 2),
+        "convert", ok=True, fits=page_fit.get("fits"), levels_tried=page_fit.get("levels_tried"), elapsed=round(time.time() - started, 2),
         lo_seconds=round(_LO_TIMER.seconds, 2), lo_runs=_LO_TIMER.runs,
         pdf_pages=result["pdf_pages"], compact_level=result["compact_level"],
         out_kb=out_kb, pdf_kb=pdf_kb, inline=bool(inline), warnings=len(result["warnings"]),
@@ -1524,6 +1660,53 @@ def clear_generated():
         remove_job(job_id)
     cleanup_expired_jobs()
     return jsonify({"ok": True})
+
+
+# 暖機：老師一打開網頁就叫醒伺服器並先跑一次很小的轉檔，等老師填完資料按下轉換時 LibreOffice 已經熱好。
+# 實測冷的第一次轉檔光 LibreOffice 就要 7.5～8.1 秒，熱的只要 1～2 秒。
+# 刻意在請求裡同步做完才回應：Cloud Run 回應送出後 CPU 會被降速，丟到背景做反而熱不起來。
+WARM_FRESH_SECONDS = 600
+_WARM_LOCK = threading.Lock()
+
+
+def run_warmup_conversion() -> None:
+    with tempfile.TemporaryDirectory(prefix="exam-format-warm-") as tmp:
+        document = Document()
+        paragraph = document.add_paragraph()
+        run = paragraph.add_run("暖機測試：一、選擇題 ABC 123")
+        run.font.name = "標楷體"
+        run._element.rPr.rFonts.set(qn("w:eastAsia"), "標楷體")
+        path = Path(tmp) / "warmup.docx"
+        document.save(str(path))
+        convert_with_libreoffice(path, ".pdf")
+
+
+@app.post("/api/warmup")
+def warmup():
+    def done(warmed: bool, reason: str, seconds: float | None = None):
+        print(json.dumps({"severity": "INFO", "message": f"usage warmup {reason}", "event": "warmup",
+                          "warmed": warmed, "reason": reason, "seconds": seconds}, ensure_ascii=False), flush=True)
+        return jsonify({"ok": True, "warmed": warmed, "reason": reason})
+
+    if time.time() - _LAST_LO_RUN["at"] < WARM_FRESH_SECONDS:
+        return done(False, "already-warm")
+    if _ACTIVE_JOBS["convert"] > 0 or rate_limited(f"warmup:{client_ip()}", 6, 600):
+        return done(False, "busy")
+    if not find_soffice():
+        return done(False, "no-libreoffice")
+    if not _WARM_LOCK.acquire(blocking=False):
+        return done(False, "in-progress")
+    started = time.time()
+    try:
+        run_warmup_conversion()
+        return done(True, "warmed", round(time.time() - started, 2))
+    except Exception as exc:
+        # 暖機失敗不影響老師，真的轉檔時會再試；只寫紀錄，不發通知。
+        print(json.dumps({"severity": "WARNING", "message": f"warmup failed: {exc}", "event": "warmup",
+                          "warmed": False, "reason": "failed"}, ensure_ascii=False), flush=True)
+        return jsonify({"ok": False, "warmed": False, "reason": "failed"})
+    finally:
+        _WARM_LOCK.release()
 
 
 @app.get("/api/health")
@@ -1735,6 +1918,7 @@ def build_daily_summary(day, fetch=fetch_log_entries) -> list[str]:
 
     requests_ = []
     usage = []
+    warmups = []
     for entry in entries:
         http = entry.get("httpRequest")
         if http:
@@ -1751,7 +1935,9 @@ def build_daily_summary(day, fetch=fetch_log_entries) -> list[str]:
             })
         elif isinstance(entry.get("jsonPayload"), dict) and entry["jsonPayload"].get("event"):
             payload = entry["jsonPayload"]
-            if payload.get("from_site"):
+            if payload.get("event") == "warmup":
+                warmups.append(payload)
+            elif payload.get("from_site") and payload.get("event") in ("analyze", "convert"):
                 usage.append(payload)
 
     blocked = sum(1 for r in requests_ if r["status"] == 403)
@@ -1792,10 +1978,14 @@ def build_daily_summary(day, fetch=fetch_log_entries) -> list[str]:
             locked = sum(1 for u in done if u.get("target_pages"))
             compacted = sum(1 for u in done if (u.get("compact_level") or 0) > 0)
             old_doc = sum(1 for u in convert_usage if u.get("ext") == ".doc")
-            lines.append(f"🔒 頁數鎖定 {locked} 次（其中自動壓縮 {compacted} 次）｜舊版 .doc {old_doc} 次")
+            not_fit = sum(1 for u in done if u.get("fits") is False)
+            not_fit_text = f"、放不進目標 {not_fit} 次" if not_fit else ""
+            lines.append(f"🔒 頁數鎖定 {locked} 次（其中自動壓縮 {compacted} 次{not_fit_text}）｜舊版 .doc {old_doc} 次")
             busy = max((u.get("busy") or 0) for u in usage)
             lo_values = [u.get("lo_seconds") or 0 for u in done]
-            lines.append(f"🧮 同一台同時最多處理 {busy} 件｜轉檔程式一般 {_median(lo_values):.1f} 秒")
+            warmed = [w.get("seconds") or 0 for w in warmups if w.get("warmed")]
+            warm_text = f"｜開網頁先暖機 {len(warmed)} 次（一般 {_median(warmed):.1f} 秒）" if warmed else ""
+            lines.append(f"🧮 同一台同時最多處理 {busy} 件｜轉檔程式一般 {_median(lo_values):.1f} 秒{warm_text}")
         failures = Counter(u.get("code") or "UNKNOWN" for u in usage if not u.get("ok"))
         if failures:
             lines.append("❌ 失敗原因：" + "、".join(f"{code} {count}" for code, count in failures.most_common()))

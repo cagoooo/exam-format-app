@@ -333,6 +333,28 @@ input[type="text"],
   color: var(--warn);
 }
 
+.page-fix {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--warn);
+  background: #fffaf0;
+}
+
+.page-fix p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.page-fix button {
+  justify-self: start;
+}
+
+.page-fix[hidden] {
+  display: none;
+}
+
 .pdf-preview {
   width: 100%;
   max-height: 420px;

@@ -35,6 +35,16 @@ if (!pageGallery && pdfPreview) {
   pdfPreview.insertAdjacentElement("afterend", pageGallery);
 }
 
+// 頁數放不進目標時，在頁數提示下方給一個「改成 N 頁重新轉換」的按鈕。
+let pageFix = document.querySelector("#pageFix");
+if (!pageFix && pageBadge) {
+  pageFix = document.createElement("div");
+  pageFix.id = "pageFix";
+  pageFix.className = "page-fix";
+  pageFix.hidden = true;
+  pageBadge.insertAdjacentElement("afterend", pageFix);
+}
+
 let objectUrls = [];
 let lastJobId = "";
 let busy = false;
@@ -217,7 +227,23 @@ function validateFile(file) {
   return "";
 }
 
+// ---------- 暖機 ----------
+// 伺服器閒置一陣子後，第一次轉檔要多等 6～7 秒。打開網頁、選好檔案時先在背景叫醒它；
+// 伺服器自己會判斷「最近剛熱過」就立刻回應，不會重複做。失敗也不影響使用，不顯示任何訊息。
+const WARMUP_INTERVAL_MS = 5 * 60 * 1000;
+let lastWarmupAt = 0;
+
+function warmUpServer() {
+  if (Date.now() - lastWarmupAt < WARMUP_INTERVAL_MS) return;
+  if (!API_BASE && !/^(localhost|127\.0\.0\.1)$/.test(location.hostname)) return;
+  lastWarmupAt = Date.now();
+  fetch(apiUrl("/api/warmup"), { method: "POST", keepalive: false }).catch(() => {});
+}
+
+warmUpServer();
+
 function onFileSelected() {
+  warmUpServer();
   const file = fileInput.files[0];
   fileLabel.textContent = file ? file.name : "拖曳或選擇考卷 Word 檔";
   resetResult();
@@ -360,11 +386,15 @@ form.addEventListener("submit", async (event) => {
   }
   if (json.pdf_pages) {
     const over = targetPages > 0 && json.pdf_pages > targetPages;
+    const minPages = json.page_fit?.min_pages;
     pageBadge.textContent = over
-      ? `PDF 共 ${json.pdf_pages} 頁，超過目標 ${targetPages} 頁，請看下方超頁診斷`
+      ? minPages
+        ? `PDF 共 ${json.pdf_pages} 頁：已用最大壓縮，仍放不進 ${targetPages} 頁`
+        : `PDF 共 ${json.pdf_pages} 頁，超過目標 ${targetPages} 頁，請看下方超頁診斷`
       : `PDF 共 ${json.pdf_pages} 頁${targetPages > 0 ? `，符合目標 ${targetPages} 頁` : ""}`;
     pageBadge.className = over ? "page-badge warn" : "page-badge ok";
     pageBadge.hidden = false;
+    if (over && minPages) showPageFix(minPages, json.page_fit.last_page_fill);
   }
   if (json.report?.length || json.warnings?.length) {
     const items = [...(json.report || []), ...(json.warnings || []).map((item) => `提醒：${item}`)];
@@ -436,7 +466,30 @@ function showPageGallery(pages) {
   pageGallery.hidden = false;
 }
 
+function showPageFix(minPages, lastPageFill) {
+  if (!pageFix) return;
+  pageFix.innerHTML = "";
+  const note = document.createElement("p");
+  const fillText = typeof lastPageFill === "number" ? `，最後一頁約用了 ${Math.round(lastPageFill * 10)} 成` : "";
+  note.textContent = `這份考卷最少需要 ${minPages} 頁${fillText}。改成 ${minPages} 頁會用最少的壓縮，字比較大、比較好讀。`;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary";
+  button.textContent = `改成 ${minPages} 頁重新轉換`;
+  button.addEventListener("click", () => {
+    if (busy) return;
+    form.target_pages.value = String(minPages);
+    form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event("submit", { cancelable: true }));
+  });
+  pageFix.append(note, button);
+  pageFix.hidden = false;
+}
+
 function resetResult(options = {}) {
+  if (pageFix) {
+    pageFix.hidden = true;
+    pageFix.innerHTML = "";
+  }
   downloadLink.hidden = true;
   pdfLink.hidden = true;
   pdfPreview.hidden = true;

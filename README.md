@@ -1,6 +1,6 @@
 # 考卷格式自動校正系統
 
-> 📌 **建置版本：2026.12.01-3**（依據 `version.json`）
+> 📌 **建置版本：2026.12.01-4**（依據 `version.json`）
 
 這是一個本機 Flask 網頁 APP，可上傳 `.docx` 或 `.doc` 考卷，重新套用固定頁面大小、雙欄、欄距、頁邊距、表頭、字型、行距與題號縮排，輸出穩定的 `.docx`。適用單位預設為「桃園市龍潭區石門國民小學」。
 
@@ -33,13 +33,14 @@ http://127.0.0.1:5127
 - 轉換前後差異摘要：報告會列出系統實際套用的格式調整、圖片策略與表格策略。
 - 大題不斷頁：大題標題盡量與下一段同頁，短題目段落盡量不拆行，表格列盡量不跨頁切開。
 - PDF 預覽與頁數檢查：若本機 Microsoft Word 可用，轉換後會同步輸出 PDF、計算頁數並產生第一頁預覽。
-- 兩頁鎖定模式：可設定目標頁數，系統會嘗試調整字級、行距、欄距與邊界。
+- 兩頁鎖定模式：可設定目標頁數，系統會嘗試調整字級、行距、欄距與邊界。第 0 級只超出一點點時由輕到重試；超出很多時先試最重的第 3 級，放不下就直接回報「最少需要幾頁、最後一頁約用了幾成」，並在網頁上給「改成 N 頁重新轉換」按鈕（回應欄位 `page_fit`）。
 - 基礎保真：保留段落中的粗體、斜體與底線。
 - 批次驗證：可一次檢查五份範例檔的頁面尺寸、邊界、欄數與欄距。
 - 分享預覽：已設定 favicon、Apple touch icon、PWA manifest、LINE/Facebook Open Graph 與 Twitter Card meta。
 - Service Worker 更新提示：偵測到新版時會主動顯示「重新整理」提示，載入最新版本。
 - 線上檔案安全：轉換結果直接隨回應傳回瀏覽器下載，伺服器上的原始檔與結果立即刪除；超過 24MB 的大檔才改用 30 分鐘有效的下載連結。
-- 多人同時使用：每位老師的「清除」只清自己的檔案；LibreOffice 每個執行緒使用獨立設定檔，同時轉檔不互相干擾。
+- 多人同時使用：每位老師的「清除」只清自己的檔案；LibreOffice 設定檔夾以「最後還回來的先借出」方式輪流使用（4 份），同時轉檔不互相干擾，剛熱好的那份會優先給下一位。
+- 暖機：網頁打開、選好檔案時在背景呼叫 `POST /api/warmup`，伺服器先跑一次很小的轉檔熱好 LibreOffice（10 分鐘內轉過檔就直接略過），老師第一次轉檔不用多等 6～7 秒。
 - 逐頁預覽：轉換後顯示 PDF 前 4 頁縮圖，點圖可放大檢查。
 - 操作便利：支援拖曳上傳、轉換中顯示已等待秒數並防止重複送出、自動帶入當學期學年度、記住上次填寫的表頭欄位與版面。
 - 內容保真補強：段落內換行（Shift+Enter）不再重複輸出、保留超連結文字、文字方塊原樣保留、MathType 公式與舊式圖片以圖片保留。
@@ -68,7 +69,7 @@ Cloud Run 服務 `exam-format-api`（`photopoet-ha364`、`asia-east1`）設定�
 gcloud run deploy exam-format-api --source . --region=asia-east1 --project=photopoet-ha364 --account=ipad@mail2.smes.tyc.edu.tw --cpu=2 --memory=2Gi
 ```
 
-每次分析／轉檔會寫一行 `usage analyze`／`usage convert` 的 JSON 紀錄（耗時、LibreOffice 耗時與次數、頁數、壓縮等級、檔案大小 KB、段落／表格／公式數、同時處理件數 `busy`），**不含檔名、教師姓名與考卷內容**。查詢範例：
+每次分析／轉檔會寫一行 `usage analyze`／`usage convert` 的 JSON 紀錄（耗時、LibreOffice 耗時與次數、頁數、壓縮等級、檔案大小 KB、段落／表格／公式數、同時處理件數 `busy`、是否放進目標頁數 `fits`、試過的壓縮等級 `levels_tried`），暖機寫 `jsonPayload.event="warmup"`，**不含檔名、教師姓名與考卷內容**。查詢範例：
 
 ```powershell
 gcloud logging read 'resource.labels.service_name="exam-format-api" AND jsonPayload.event="convert"' --project=photopoet-ha364 --account=ipad@mail2.smes.tyc.edu.tw --limit=200 --format=json
