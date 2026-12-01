@@ -81,6 +81,15 @@ Cloud Scheduler 工作 `exam-format-daily-summary`（`asia-east1`）每天 **07:
 - 端點只接受 `SUMMARY_INVOKER_EMAIL` 服務帳戶簽發、`aud` 等於 `SUMMARY_AUDIENCE` 的權杖，其他一律 403。
 - 手動補發某一天：`gcloud scheduler jobs run exam-format-daily-summary --location=asia-east1 --project=photopoet-ha364 --account=ipad@mail2.smes.tyc.edu.tw`（預設前一天）；指定日期可在工作的 body 帶 `{"date":"YYYY-MM-DD"}`，只看內容不發送加 `"dry_run": true`。
 
+### 伺服器字型（PDF 與預覽）
+
+伺服器沒有 Windows 的標楷體，轉 PDF 時原本會落到香港字形的黑體（Noto Sans CJK HK）。2026-12-01 起 Docker 建置時安裝：
+
+- **全字庫正楷體 TW-Kai／TW-Kai-Ext-B**：字型來源為國家發展委員會「全字庫」（https://www.cns11643.gov.tw/ ，`opendata/Fonts_Kai.zip`），依「政府資料開放授權條款－第 1 版」使用。建置時由 `scripts/install_tw_kai.py` 下載並核對 SHA-256，官方檔案更新導致檢查碼不符時建置會失敗，需重新核對後更新腳本裡的 `SHA256`。
+- **字型對應** `config/fonts/99-exam-format-tw.conf`：標楷體／DFKai-SB → 全字庫正楷體；新細明體／細明體 → Noto Serif CJK TC；微軟正黑體 → Noto Sans CJK TC；其他中文優先台灣字形。
+
+老師下載的 Word 檔仍標示「標楷體」，在 Windows 開啟時使用電腦本身的標楷體。
+
 ## 社群分享與 GitHub Pages
 
 OG 圖片位於：
