@@ -94,9 +94,16 @@
   window.addEventListener("error", (event) => {
     // 只回報本網站自己的程式錯誤；瀏覽器外掛或跨網域腳本的錯誤略過。
     if (!event.filename || !event.filename.startsWith(window.location.origin)) return;
+    // Threads／臉書／IG 等 App 內建瀏覽器會把自己的程式塞進網頁，iPhone 回報時檔名是網頁本身、行號 1
+    // （例：undefined is not an object (evaluating 'window.webkit.messageHandlers')）。
+    // 本站網頁第 1 行是 <!doctype html>，不會有程式，所以這類錯誤略過不回報。
+    const pageUrl = window.location.href.split(/[?#]/)[0];
+    const isPageItself = event.filename.split(/[?#]/)[0] === pageUrl;
+    if (isPageItself && (event.lineno || 0) <= 1) return;
+    if (/webkit\.messageHandlers|__gCrWeb|_AutofillCallbackHandler/.test(String(event.message || ""))) return;
     if (scriptReports >= 3) return;
     scriptReports += 1;
-    const file = event.filename.split("/").pop().split("?")[0];
+    const file = event.filename.split("/").pop().split("?")[0] || "index.html";
     reportError({ kind: "script", message: event.message, source: `${file}:${event.lineno}:${event.colno}` });
   });
 
