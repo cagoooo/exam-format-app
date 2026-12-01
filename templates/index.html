@@ -47,7 +47,7 @@
           <p class="eyebrow">{{ school_name }}</p>
           <h1>{{ app_title }}</h1>
         </div>
-        <button id="clearBtn" class="icon-button" title="清除暫存檔" type="button">⟲</button>
+        <button id="clearBtn" class="icon-button" title="清除這次的檔案與結果，重新開始" aria-label="清除這次的檔案與結果" type="button">⟲</button>
       </header>
 
       <form id="convertForm" class="editor">
@@ -121,6 +121,7 @@
       <div id="status" class="status idle">尚未選擇檔案</div>
       <div id="pageBadge" class="page-badge" hidden></div>
       <img id="pdfPreview" class="pdf-preview" alt="PDF 第一頁預覽" hidden>
+      <div id="pageGallery" class="page-gallery" hidden></div>
       <div id="preview" class="preview"></div>
       <div class="download-row">
         <a id="downloadLink" class="download" href="#" hidden>下載校正後 DOCX</a>
@@ -128,6 +129,7 @@
       </div>
       <div id="report" class="report" hidden></div>
       <div class="rule-list">
+        <p class="privacy-note">🔒 考卷只用於這次轉換：轉換完成後，伺服器上的原始檔與結果會立即刪除（超過 24MB 的大檔最多保留 30 分鐘供下載），不會長期保存。</p>
         <h3>固定規則</h3>
         <p>B4/A4 頁面尺寸、雙欄、欄距、頁邊距、表頭、中文字型、段落行距與題號縮排會重新套用；若可匯出 PDF，會同步檢查頁數。</p>
       </div>

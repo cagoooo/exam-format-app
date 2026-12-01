@@ -1,6 +1,16 @@
+// LINE 內建瀏覽器無法順利下載 Word／PDF，自動改用手機預設瀏覽器開啟。
+(function escapeLineInAppBrowser() {
+  if (!/\bLine\//i.test(navigator.userAgent)) return;
+  const url = new URL(window.location.href);
+  if (url.searchParams.get("openExternalBrowser") === "1") return;
+  url.searchParams.set("openExternalBrowser", "1");
+  window.location.replace(url.toString());
+})();
+
 const form = document.querySelector("#convertForm");
 const fileInput = document.querySelector("#fileInput");
 const fileLabel = document.querySelector("#fileLabel");
+const dropzone = document.querySelector(".dropzone");
 const statusBox = document.querySelector("#status");
 const preview = document.querySelector("#preview");
 const downloadLink = document.querySelector("#downloadLink");
@@ -9,9 +19,26 @@ const pdfPreview = document.querySelector("#pdfPreview");
 const pageBadge = document.querySelector("#pageBadge");
 const report = document.querySelector("#report");
 const analyzeBtn = document.querySelector("#analyzeBtn");
+const convertBtn = document.querySelector("#convertBtn");
 const clearBtn = document.querySelector("#clearBtn");
 const API_BASE = (window.EXAM_FORMAT_API_BASE || "").replace(/\/$/, "");
 const REQUEST_TIMEOUT_MS = 240000;
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const STORAGE_KEY = "examFormat.fields.v1";
+const REMEMBERED_FIELDS = ["school", "exam_name", "subject", "teacher", "grade", "class_name", "duration", "target_pages", "profile"];
+
+let pageGallery = document.querySelector("#pageGallery");
+if (!pageGallery && pdfPreview) {
+  pageGallery = document.createElement("div");
+  pageGallery.id = "pageGallery";
+  pageGallery.className = "page-gallery";
+  pageGallery.hidden = true;
+  pdfPreview.insertAdjacentElement("afterend", pageGallery);
+}
+
+let objectUrls = [];
+let lastJobId = "";
+let busy = false;
 
 function apiUrl(path) {
   if (!API_BASE) return path;
@@ -26,6 +53,26 @@ function assetUrl(path) {
 function setStatus(message, mode = "idle") {
   statusBox.textContent = message;
   statusBox.className = `status ${mode}`;
+}
+
+function setBusy(isBusy) {
+  busy = isBusy;
+  [analyzeBtn, convertBtn, clearBtn].forEach((button) => {
+    if (button) button.disabled = isBusy;
+  });
+  form.setAttribute("aria-busy", isBusy ? "true" : "false");
+}
+
+// 等待時每秒更新秒數，讓老師知道系統還在處理、沒有當掉。
+function startProgress(message, hint) {
+  const started = Date.now();
+  const render = () => {
+    const seconds = Math.floor((Date.now() - started) / 1000);
+    setStatus(`${message}已等待 ${seconds} 秒${hint ? `（${hint}）` : ""}`, "busy");
+  };
+  render();
+  const timer = setInterval(render, 1000);
+  return () => clearInterval(timer);
 }
 
 function currentFormData() {
@@ -43,7 +90,7 @@ async function fetchWithTimeout(url, options = {}) {
     if (error.name === "AbortError") {
       throw new Error("線上轉換等待逾時。檔案可能太大或圖片太多，請稍後再試，或先壓縮圖片後重新上傳。");
     }
-    throw error;
+    throw new Error("連不上轉換伺服器，請確認網路連線後再試一次。");
   } finally {
     clearTimeout(timeout);
   }
@@ -53,6 +100,7 @@ async function readJsonResponse(res) {
   try {
     return await res.json();
   } catch {
+    if (res.status === 413) return { error: "檔案超過 25MB 上限，請先壓縮圖片或分成兩份後再上傳。" };
     return { error: "伺服器回應格式不正確，請稍後再試。" };
   }
 }
@@ -63,37 +111,161 @@ function formatExpiry(seconds) {
   return `下載連結約 ${minutes} 分鐘內有效。`;
 }
 
-fileInput.addEventListener("change", () => {
+// ---------- 學年度自動帶入與欄位記憶 ----------
+
+function rocNumberToChinese(n) {
+  const digits = "零一二三四五六七八九";
+  if (n < 100 || n > 199) return String(n);
+  const tens = Math.floor((n % 100) / 10);
+  const ones = n % 10;
+  let text = "一百";
+  if (tens === 0) {
+    if (ones) text += `零${digits[ones]}`;
+  } else {
+    text += `${digits[tens]}十`;
+    if (ones) text += digits[ones];
+  }
+  return text;
+}
+
+function currentSemesterText(date = new Date()) {
+  const year = date.getFullYear();
+  const month = date.getMonth() + 1;
+  // 8 月起為新學年上學期；1 月仍屬上學期；2～7 月為下學期。
+  const rocYear = month >= 8 ? year - 1911 : year - 1912;
+  const term = month >= 8 || month === 1 ? "上學期" : "下學期";
+  return `${rocNumberToChinese(rocYear)}學年度${term}`;
+}
+
+function restoreFields() {
+  if (form.semester) form.semester.value = currentSemesterText();
+  let saved = {};
+  try {
+    saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+  } catch {
+    saved = {};
+  }
+  REMEMBERED_FIELDS.forEach((name) => {
+    if (!(name in saved)) return;
+    if (name === "profile") {
+      const radio = form.querySelector(`input[name="profile"][value="${CSS.escape(saved.profile)}"]`);
+      if (radio) radio.checked = true;
+      return;
+    }
+    if (form[name]) form[name].value = saved[name];
+  });
+}
+
+function saveFields() {
+  const data = {};
+  REMEMBERED_FIELDS.forEach((name) => {
+    if (name === "profile") {
+      const checked = form.querySelector('input[name="profile"]:checked');
+      if (checked) data.profile = checked.value;
+      return;
+    }
+    if (form[name]) data[name] = form[name].value;
+  });
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // 無痕模式等情況無法儲存，不影響轉換。
+  }
+}
+
+restoreFields();
+form.addEventListener("input", (event) => {
+  if (event.target !== fileInput) saveFields();
+});
+form.addEventListener("change", (event) => {
+  if (event.target !== fileInput) saveFields();
+});
+
+// ---------- 選檔與拖曳 ----------
+
+function validateFile(file) {
+  if (!file) return "請先選擇 Word 檔。";
+  if (!/\.docx?$/i.test(file.name)) return "只支援 .docx 或 .doc 檔，請在 Word 另存新檔後再上傳。";
+  if (file.size > MAX_UPLOAD_BYTES) return `檔案約 ${(file.size / 1024 / 1024).toFixed(1)}MB，超過 25MB 上限，請先壓縮圖片或分成兩份。`;
+  return "";
+}
+
+function onFileSelected() {
   const file = fileInput.files[0];
   fileLabel.textContent = file ? file.name : "拖曳或選擇考卷 Word 檔";
   resetResult();
-  setStatus(file ? "已選擇檔案，可以分析或直接轉換" : "尚未選擇檔案");
+  const problem = file ? validateFile(file) : "";
+  if (problem) {
+    setStatus(problem, "error");
+  } else {
+    setStatus(file ? "已選擇檔案，可以分析或直接轉換" : "尚未選擇檔案");
+  }
+}
+
+fileInput.addEventListener("change", onFileSelected);
+
+// 避免檔案拖到框外時，瀏覽器直接把 Word 檔打開或下載。
+["dragover", "drop"].forEach((type) => {
+  window.addEventListener(type, (event) => {
+    if (event.dataTransfer && [...event.dataTransfer.types].includes("Files")) event.preventDefault();
+  });
 });
 
+if (dropzone) {
+  ["dragenter", "dragover"].forEach((type) => {
+    dropzone.addEventListener(type, (event) => {
+      event.preventDefault();
+      dropzone.classList.add("dragging");
+    });
+  });
+  ["dragleave", "dragend"].forEach((type) => {
+    dropzone.addEventListener(type, () => dropzone.classList.remove("dragging"));
+  });
+  dropzone.addEventListener("drop", (event) => {
+    event.preventDefault();
+    dropzone.classList.remove("dragging");
+    const file = event.dataTransfer?.files?.[0];
+    if (!file || busy) return;
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    fileInput.files = transfer.files;
+    onFileSelected();
+  });
+}
+
+// ---------- 分析與轉換 ----------
+
 analyzeBtn.addEventListener("click", async () => {
-  if (!fileInput.files[0]) {
-    setStatus("請先選擇 Word 檔。", "error");
+  if (busy) return;
+  const problem = validateFile(fileInput.files[0]);
+  if (problem) {
+    setStatus(problem, "error");
     return;
   }
-  setStatus("正在分析原始檔內容...", "busy");
   preview.innerHTML = "";
   report.innerHTML = "";
   report.hidden = true;
+  setBusy(true);
+  const stop = startProgress("正在分析原始檔內容…", "通常 1～5 秒");
   let res, json;
   try {
     res = await fetchWithTimeout(apiUrl("/api/analyze"), { method: "POST", body: currentFormData() });
     json = await readJsonResponse(res);
   } catch (error) {
+    stop();
+    setBusy(false);
     setStatus(error.message || "分析失敗。", "error");
     return;
   }
+  stop();
+  setBusy(false);
   if (!res.ok) {
     setStatus(json.error || "分析失敗。", "error");
     showDetails(json.details);
     return;
   }
-  setStatus(`分析完成：共讀到 ${json.blocks} 個內容區塊。${formatExpiry(json.expires_in_seconds)}`, "ok");
-  preview.innerHTML = json.preview.map((line) => `<p>${escapeHtml(line)}</p>`).join("");
+  setStatus(`分析完成：共讀到 ${json.blocks} 個內容區塊。`, "ok");
+  preview.innerHTML = (json.preview || []).map((line) => `<p>${escapeHtml(line)}</p>`).join("");
   if (json.diagnostics?.length) {
     const items = ["超頁診斷：", ...json.diagnostics.map((item) => `- ${item}`)];
     report.innerHTML = items.map((item) => `<p>${escapeHtml(item)}</p>`).join("");
@@ -103,41 +275,64 @@ analyzeBtn.addEventListener("click", async () => {
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!fileInput.files[0]) {
-    setStatus("請先選擇 Word 檔。", "error");
+  if (busy) return;
+  const problem = validateFile(fileInput.files[0]);
+  if (problem) {
+    setStatus(problem, "error");
     return;
   }
-  setStatus("正在套用固定格式並產生 Word...", "busy");
+  saveFields();
   resetResult({ keepPreview: true });
+  setBusy(true);
+  const stop = startProgress("正在套用固定格式並產生 Word 與 PDF…", "通常 5～30 秒，請勿關閉頁面");
   let res, json;
   try {
     res = await fetchWithTimeout(apiUrl("/api/convert"), { method: "POST", body: currentFormData() });
     json = await readJsonResponse(res);
   } catch (error) {
+    stop();
+    setBusy(false);
     setStatus(error.message || "轉換失敗。", "error");
     return;
   }
+  stop();
+  setBusy(false);
   if (!res.ok) {
     setStatus(json.error || "轉換失敗。", "error");
     showDetails(json.details);
     return;
   }
+  lastJobId = json.job_id || "";
+  const targetPages = Number(form.target_pages.value || 0);
   const pageText = json.pdf_pages ? `，PDF ${json.pdf_pages} 頁` : "";
   const compactText = json.compact_level ? `，已套用第 ${json.compact_level} 級壓縮` : "";
   setStatus(`轉換完成：段落 ${json.stats.paragraphs}、表格 ${json.stats.tables}${pageText}${compactText}。${formatExpiry(json.expires_in_seconds)}`, "ok");
-  downloadLink.href = assetUrl(json.download);
-  downloadLink.hidden = false;
-  if (json.pdf) {
-    pdfLink.href = assetUrl(json.pdf);
-    pdfLink.hidden = false;
-  }
-  if (json.preview) {
-    pdfPreview.src = assetUrl(json.preview);
-    pdfPreview.hidden = false;
+
+  if (json.files?.docx) {
+    // 新版：檔案已隨回應送到瀏覽器，直接在本機下載，不會因為伺服器換機器而找不到檔案。
+    setBlobLink(downloadLink, json.files.docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    if (json.files.pdf) setBlobLink(pdfLink, json.files.pdf, "application/pdf");
+    showPageGallery(json.files.pages || []);
+  } else {
+    downloadLink.href = assetUrl(json.download);
+    downloadLink.removeAttribute("download");
+    downloadLink.hidden = false;
+    if (json.pdf) {
+      pdfLink.href = assetUrl(json.pdf);
+      pdfLink.removeAttribute("download");
+      pdfLink.hidden = false;
+    }
+    if (json.preview) {
+      pdfPreview.src = assetUrl(json.preview);
+      pdfPreview.hidden = false;
+    }
   }
   if (json.pdf_pages) {
-    pageBadge.textContent = `PDF 頁數：${json.pdf_pages}`;
-    pageBadge.className = json.pdf_pages > Number(form.target_pages.value || 0) ? "page-badge warn" : "page-badge ok";
+    const over = targetPages > 0 && json.pdf_pages > targetPages;
+    pageBadge.textContent = over
+      ? `PDF 共 ${json.pdf_pages} 頁，超過目標 ${targetPages} 頁，請看下方超頁診斷`
+      : `PDF 共 ${json.pdf_pages} 頁${targetPages > 0 ? `，符合目標 ${targetPages} 頁` : ""}`;
+    pageBadge.className = over ? "page-badge warn" : "page-badge ok";
     pageBadge.hidden = false;
   }
   if (json.report?.length || json.warnings?.length) {
@@ -148,10 +343,67 @@ form.addEventListener("submit", async (event) => {
 });
 
 clearBtn.addEventListener("click", async () => {
-  await fetchWithTimeout(apiUrl("/api/clear"), { method: "POST" });
+  if (busy) return;
+  const jobId = lastJobId;
+  fileInput.value = "";
+  fileLabel.textContent = "拖曳或選擇考卷 Word 檔";
   resetResult();
-  setStatus("暫存檔已清除。", "ok");
+  lastJobId = "";
+  setStatus("已清除這次的檔案與結果，可以重新選擇考卷。", "ok");
+  if (!jobId) return;
+  try {
+    const data = new FormData();
+    data.set("job_id", jobId);
+    await fetchWithTimeout(apiUrl("/api/clear"), { method: "POST", body: data });
+  } catch {
+    // 伺服器端檔案本來就會在 30 分鐘內自動刪除，清除失敗不影響使用。
+  }
 });
+
+// ---------- 結果顯示 ----------
+
+function base64ToBlob(base64, type) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return new Blob([bytes], { type });
+}
+
+function trackUrl(url) {
+  objectUrls.push(url);
+  return url;
+}
+
+function setBlobLink(link, file, type) {
+  link.href = trackUrl(URL.createObjectURL(base64ToBlob(file.data, type)));
+  link.download = file.name;
+  link.hidden = false;
+}
+
+function showPageGallery(pages) {
+  if (!pageGallery || !pages.length) return;
+  pageGallery.innerHTML = "";
+  pages.forEach((data, index) => {
+    const url = trackUrl(URL.createObjectURL(base64ToBlob(data, "image/jpeg")));
+    const figure = document.createElement("figure");
+    figure.className = "page-thumb";
+    const link = document.createElement("a");
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.title = `在新分頁放大第 ${index + 1} 頁`;
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = `PDF 第 ${index + 1} 頁預覽`;
+    img.loading = "lazy";
+    link.appendChild(img);
+    const caption = document.createElement("figcaption");
+    caption.textContent = `第 ${index + 1} 頁（點圖放大）`;
+    figure.append(link, caption);
+    pageGallery.appendChild(figure);
+  });
+  pageGallery.hidden = false;
+}
 
 function resetResult(options = {}) {
   downloadLink.hidden = true;
@@ -160,6 +412,12 @@ function resetResult(options = {}) {
   pageBadge.hidden = true;
   report.hidden = true;
   report.innerHTML = "";
+  if (pageGallery) {
+    pageGallery.hidden = true;
+    pageGallery.innerHTML = "";
+  }
+  objectUrls.forEach((url) => URL.revokeObjectURL(url));
+  objectUrls = [];
   if (!options.keepPreview) preview.innerHTML = "";
 }
 
@@ -170,7 +428,7 @@ function showDetails(details = []) {
 }
 
 function escapeHtml(value) {
-  return value.replace(/[&<>"']/g, (char) => ({
+  return String(value ?? "").replace(/[&<>"']/g, (char) => ({
     "&": "&amp;",
     "<": "&lt;",
     ">": "&gt;",

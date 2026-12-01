@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-Hant" data-app-version="2026.11.17-1">
+<html lang="zh-Hant" data-app-version="2026.12.01-1">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -24,7 +24,7 @@
   <meta name="twitter:title" content="考卷格式自動校正系統">
   <meta name="twitter:description" content="固定版面、頁數檢查、Word 與 PDF 輸出的考卷格式標準化工具。">
   <meta name="twitter:image" content="https://cagoooo.github.io/exam-format-app/static/assets/og-exam-format.png?v=20260706-og1">
-  <link rel="stylesheet" href="static/styles.css?v=2026.11.17-1">
+  <link rel="stylesheet" href="static/styles.css?v=2026.12.01-1">
   <script>
     window.EXAM_FORMAT_API_BASE = "https://exam-format-api-142975838924.asia-east1.run.app";
   </script>
@@ -37,7 +37,7 @@
           <p class="eyebrow">桃園市龍潭區石門國民小學</p>
           <h1>考卷格式自動校正系統</h1>
         </div>
-        <button id="clearBtn" class="icon-button" title="清除暫存檔" type="button">⟲</button>
+        <button id="clearBtn" class="icon-button" title="清除這次的檔案與結果，重新開始" aria-label="清除這次的檔案與結果" type="button">⟲</button>
       </header>
 
       <form id="convertForm" class="editor">
@@ -124,6 +124,7 @@
       <div id="status" class="status idle">尚未選擇檔案</div>
       <div id="pageBadge" class="page-badge" hidden></div>
       <img id="pdfPreview" class="pdf-preview" alt="PDF 第一頁預覽" hidden>
+      <div id="pageGallery" class="page-gallery" hidden></div>
       <div id="preview" class="preview"></div>
       <div class="download-row">
         <a id="downloadLink" class="download" href="#" hidden>下載校正後 DOCX</a>
@@ -131,6 +132,7 @@
       </div>
       <div id="report" class="report" hidden></div>
       <div class="rule-list">
+        <p class="privacy-note">🔒 考卷只用於這次轉換：轉換完成後，伺服器上的原始檔與結果會立即刪除（超過 24MB 的大檔最多保留 30 分鐘供下載），不會長期保存。</p>
         <h3>固定規則</h3>
         <p>B4/A4 頁面尺寸、雙欄、欄距、頁邊距、表頭、中文字型、段落行距與題號縮排會重新套用；轉換後會同步檢查 PDF 頁數。</p>
       </div>
@@ -155,10 +157,10 @@
     <div class="footer-bottom">
       <p class="site-credit">Made with <span class="site-credit__heart" aria-label="愛心">❤️</span> by
         <a href="https://cagoooo.github.io/Akai/" target="_blank" rel="noopener noreferrer" title="阿凱老師教育科技創新專區" class="site-credit__author">阿凱老師</a><span class="footer-school"><span class="footer-dot" aria-hidden="true">・</span>桃園市龍潭區石門國民小學</span></p>
-      <p class="version-tag">v2026.11.17-1</p>
+      <p class="version-tag">v2026.12.01-1</p>
     </div>
   </footer>
-  <script src="static/app.js?v=2026.11.17-1"></script>
-  <script src="static/sw-update.js?v=2026.11.17-1"></script>
+  <script src="static/app.js?v=2026.12.01-1"></script>
+  <script src="static/sw-update.js?v=2026.12.01-1"></script>
 </body>
 </html>

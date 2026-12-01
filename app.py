@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 import uuid
 from copy import deepcopy
@@ -21,6 +24,8 @@ from docx.text.paragraph import Paragraph
 from docx.enum.section import WD_ORIENT
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.opc.part import Part
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, Twips
@@ -40,6 +45,9 @@ SCHOOL_NAME = "桃園市龍潭區石門國民小學"
 APP_TITLE = "考卷格式自動校正系統"
 APP_DESCRIPTION = "固定版面、頁數檢查、Word 與 PDF 輸出的考卷格式標準化工具。"
 ASSET_VERSION = "20260706-og1"
+# 轉換結果直接放在回應裡（base64），避免 Cloud Run 多台機器時下載被分到別台而找不到檔案。
+INLINE_RESULT_MAX_BYTES = 24 * 1024 * 1024
+MAX_PREVIEW_PAGES = 4
 
 
 @dataclass(frozen=True)
@@ -197,10 +205,13 @@ def convert_with_libreoffice(path: Path, target_ext: str) -> Path:
 
     out_dir = path.parent
     before = {p.name for p in out_dir.glob(f"*{target_ext}")}
+    # 每個執行緒用自己的 LibreOffice 設定檔夾，避免多位老師同時轉檔時互相卡住或沒產出檔案。
+    profile_dir = Path(tempfile.gettempdir()) / f"exam-format-lo-profile-{threading.get_ident()}"
     try:
         subprocess.run(
             [
                 soffice,
+                f"-env:UserInstallation={profile_dir.as_uri()}",
                 "--headless",
                 "--nologo",
                 "--nofirststartwizard",
@@ -245,6 +256,63 @@ def convert_doc_to_docx(path: Path) -> Path:
         return convert_with_libreoffice(path, ".docx")
 
 
+IMAGE_REL_XPATH = ".//a:blip | .//*[local-name()='imagedata']"
+IMAGE_REL_ATTRS = (qn("r:embed"), qn("r:id"))
+
+
+def collect_image_rels(element, part) -> list[dict]:
+    """收集段落或表格內所有圖片（新式 DrawingML 與舊式 VML 圖片都算）。"""
+    images: list[dict] = []
+    seen: set[str] = set()
+    for node in element.xpath(IMAGE_REL_XPATH):
+        for attr in IMAGE_REL_ATTRS:
+            rel_id = node.get(attr)
+            if not rel_id or rel_id in seen:
+                continue
+            related = part.related_parts.get(rel_id)
+            if related is None or not str(related.content_type).startswith("image/"):
+                continue
+            seen.add(rel_id)
+            images.append(
+                {
+                    "rel_id": rel_id,
+                    "blob": related.blob,
+                    "content_type": related.content_type,
+                    "filename": Path(related.partname).name,
+                }
+            )
+    return images
+
+
+def collect_external_links(element, part) -> dict[str, str]:
+    """收集超連結網址，保留原始 XML 時要在新文件重新建立連結關係。"""
+    links: dict[str, str] = {}
+    for node in element.xpath(".//w:hyperlink"):
+        rel_id = node.get(qn("r:id"))
+        rel = part.rels.get(rel_id) if rel_id else None
+        if rel is not None and rel.is_external:
+            links[rel_id] = rel.target_ref
+    return links
+
+
+def paragraph_runs(paragraph: Paragraph) -> list[dict]:
+    """依序讀出段落文字片段（含超連結裡的文字），保留粗體、斜體、底線。"""
+    runs: list[dict] = []
+    for item in paragraph.iter_inner_content():
+        for run in getattr(item, "runs", None) or [item]:
+            run_text = run.text
+            if run_text:
+                runs.append(
+                    {
+                        "text": run_text,
+                        "bold": bool(run.bold),
+                        "italic": bool(run.italic),
+                        "underline": bool(run.underline),
+                    }
+                )
+    return runs
+
+
 def iter_docx_blocks(path: Path) -> list[dict]:
     doc = Document(str(path))
     blocks: list[dict] = []
@@ -253,46 +321,28 @@ def iter_docx_blocks(path: Path) -> list[dict]:
         if child.tag == qn("w:p"):
             paragraph = Paragraph(child, doc)
             text = normalize_text(paragraph.text)
-            has_special_inline = bool(child.xpath(".//m:oMath | .//m:oMathPara | .//w:ruby"))
-            runs = []
-            images = []
-            for run in paragraph.runs:
-                run_text = run.text
-                if run_text:
-                    runs.append(
-                        {
-                            "text": run_text,
-                            "bold": bool(run.bold),
-                            "italic": bool(run.italic),
-                            "underline": bool(run.underline),
-                        }
-                    )
-                for blip in run._element.xpath(".//a:blip"):
-                    rel_id = blip.get(qn("r:embed"))
-                    if not rel_id:
-                        continue
-                    part = paragraph.part.related_parts.get(rel_id)
-                    if not part:
-                        continue
-                    images.append(
-                        {
-                            "rel_id": rel_id,
-                            "blob": part.blob,
-                            "content_type": part.content_type,
-                            "filename": Path(part.partname).name,
-                        }
-                    )
-            if text or images or has_special_inline:
+            has_formula = bool(child.xpath(".//m:oMath | .//m:oMathPara"))
+            has_ruby = bool(child.xpath(".//w:ruby"))
+            has_textbox = bool(child.xpath(".//w:txbxContent"))
+            # MathType 公式（OLE 物件）與舊式 VML 圖片：保留成圖片，否則會整個消失。
+            has_object = not has_textbox and bool(child.xpath(".//w:object | .//w:pict"))
+            # 公式、注音、文字方塊、舊式物件無法用純文字重建，整段保留原始 XML。
+            preserve_xml = has_formula or has_ruby or has_textbox or has_object
+            images = collect_image_rels(child, doc.part)
+            if text or images or preserve_xml:
                 blocks.append(
                     {
                         "type": "paragraph",
                         "text": text,
-                        "runs": runs,
+                        "runs": paragraph_runs(paragraph),
                         "images": images,
-                        "xml": deepcopy(child) if has_special_inline else None,
-                        "preserve_xml": has_special_inline,
-                        "has_formula": bool(child.xpath(".//m:oMath | .//m:oMathPara")),
-                        "has_ruby": bool(child.xpath(".//w:ruby")),
+                        "xml": deepcopy(child) if preserve_xml else None,
+                        "preserve_xml": preserve_xml,
+                        "has_formula": has_formula,
+                        "has_ruby": has_ruby,
+                        "has_textbox": has_textbox,
+                        "has_object": has_object,
+                        "links": collect_external_links(child, doc.part) if preserve_xml else {},
                     }
                 )
         elif child.tag == qn("w:tbl"):
@@ -302,16 +352,17 @@ def iter_docx_blocks(path: Path) -> list[dict]:
                 cells = [normalize_text(cell.text) for cell in row.cells]
                 if any(cells):
                     rows.append(cells)
-            if rows:
-                table_images = {}
-                for blip in child.xpath(".//a:blip"):
-                    rel_id = blip.get(qn("r:embed"))
-                    if not rel_id:
-                        continue
-                    part = doc.part.related_parts.get(rel_id)
-                    if part:
-                        table_images[rel_id] = {"blob": part.blob, "content_type": part.content_type}
-                blocks.append({"type": "table", "rows": rows, "xml": deepcopy(child), "images": table_images})
+            table_images = {image["rel_id"]: image for image in collect_image_rels(child, doc.part)}
+            if rows or table_images:
+                blocks.append(
+                    {
+                        "type": "table",
+                        "rows": rows or [[""]],
+                        "xml": deepcopy(child),
+                        "images": table_images,
+                        "links": collect_external_links(child, doc.part),
+                    }
+                )
 
     return blocks
 
@@ -346,6 +397,10 @@ def analyze_layout_risks(blocks: list[dict], profile: ExamProfile, limit: int = 
                 risks.append((55, f"第 {paragraph_index} 段含 Word 公式，已保留公式 XML；若仍超頁，建議檢查公式所在題目是否可縮小行距。"))
             if block.get("has_ruby"):
                 risks.append((55, f"第 {paragraph_index} 段含國語注音 ruby，已保留注音 XML；注音會增加行高，可能影響頁數。"))
+            if block.get("has_textbox"):
+                risks.append((75, f"第 {paragraph_index} 段含文字方塊或圖案，已原樣保留；文字方塊位置不會隨雙欄重新排列，請下載後檢查是否重疊。"))
+            if block.get("has_object"):
+                risks.append((50, f"第 {paragraph_index} 段含 MathType 公式或舊式圖片物件，已轉成圖片保留；輸出檔中無法再雙擊編輯，要修改請改原始檔。"))
             for image in block.get("images", []):
                 image_index += 1
                 native_width = image_native_width_inches(image)
@@ -506,18 +561,65 @@ def add_block_images(document: Document, profile: ExamProfile, images: list[dict
             set_run_font(fallback, profile.font, max(8, profile.body_size - 1))
 
 
-def insert_paragraph_xml(document: Document, paragraph_xml, profile: ExamProfile, images: list[dict] | None = None) -> Paragraph:
-    rel_id_map = {}
-    for image in images or []:
-        old_rel_id = image.get("rel_id")
-        if not old_rel_id:
+def add_image_part(document: Document, image: dict) -> str:
+    """把圖片加入新文件並回傳 relationship id；EMF/WMF 等 python-docx 不認得的格式改用原始檔直接複製。"""
+    try:
+        rel_id, _image = document.part.get_or_add_image(BytesIO(image["blob"]))
+        return rel_id
+    except Exception:
+        ext = Path(image.get("filename") or "image.bin").suffix.lower() or ".bin"
+        partname = document.part.package.next_partname(f"/word/media/image%d{ext}")
+        part = Part(partname, image.get("content_type") or "application/octet-stream", image["blob"], document.part.package)
+        return document.part.relate_to(part, RT.IMAGE)
+
+
+R_NS_PREFIX = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+
+def relink_xml(document: Document, xml, images: dict[str, dict], links: dict[str, str] | None = None) -> None:
+    """把原文件的圖片、超連結關係接到新文件；接不到的關係（如 MathType 的 OLE 本體）拿掉，避免 Word 開檔說檔案損毀。"""
+    valid: set[str] = set()
+    image_map: dict[str, str] = {}
+    for node in xml.xpath(IMAGE_REL_XPATH):
+        for attr in IMAGE_REL_ATTRS:
+            old_rel_id = node.get(attr)
+            if not old_rel_id or old_rel_id not in images:
+                continue
+            if old_rel_id not in image_map:
+                image_map[old_rel_id] = add_image_part(document, images[old_rel_id])
+            node.set(attr, image_map[old_rel_id])
+            valid.add(image_map[old_rel_id])
+    link_map: dict[str, str] = {}
+    for node in xml.xpath(".//w:hyperlink"):
+        old_rel_id = node.get(qn("r:id"))
+        if old_rel_id and links and old_rel_id in links:
+            if old_rel_id not in link_map:
+                link_map[old_rel_id] = document.part.relate_to(links[old_rel_id], RT.HYPERLINK, is_external=True)
+            node.set(qn("r:id"), link_map[old_rel_id])
+            valid.add(link_map[old_rel_id])
+    for node in list(xml.iter()):
+        if not isinstance(node.tag, str):
             continue
-        new_rel_id, _image = document.part.get_or_add_image(BytesIO(image["blob"]))
-        rel_id_map[old_rel_id] = new_rel_id
-    for blip in paragraph_xml.xpath(".//a:blip"):
-        old_rel_id = blip.get(qn("r:embed"))
-        if old_rel_id in rel_id_map:
-            blip.set(qn("r:embed"), rel_id_map[old_rel_id])
+        for attr in [key for key in node.attrib if key.startswith(R_NS_PREFIX)]:
+            if node.get(attr) in valid:
+                continue
+            if node.tag.endswith("}OLEObject"):
+                # MathType 等 OLE 物件只保留顯示用的圖片，拿掉無法帶過來的可編輯本體。
+                parent = node.getparent()
+                if parent is not None:
+                    parent.remove(node)
+                break
+            del node.attrib[attr]
+
+
+def insert_paragraph_xml(
+    document: Document,
+    paragraph_xml,
+    profile: ExamProfile,
+    images: list[dict] | None = None,
+    links: dict[str, str] | None = None,
+) -> Paragraph:
+    relink_xml(document, paragraph_xml, {image["rel_id"]: image for image in images or [] if image.get("rel_id")}, links)
     body = document._body._element
     sect_pr = body.sectPr
     if sect_pr is not None:
@@ -567,13 +669,15 @@ def apply_table_cell_margins(table: Table, compact_level: int = 0) -> None:
                 node.set(qn("w:type"), "dxa")
 
 
-def insert_table_xml(document: Document, table_xml, profile: ExamProfile, images: dict | None = None, compact_level: int = 0) -> Table:
-    for blip in table_xml.xpath(".//a:blip"):
-        old_rel_id = blip.get(qn("r:embed"))
-        if not old_rel_id or not images or old_rel_id not in images:
-            continue
-        new_rel_id, _image = document.part.get_or_add_image(BytesIO(images[old_rel_id]["blob"]))
-        blip.set(qn("r:embed"), new_rel_id)
+def insert_table_xml(
+    document: Document,
+    table_xml,
+    profile: ExamProfile,
+    images: dict | None = None,
+    compact_level: int = 0,
+    links: dict[str, str] | None = None,
+) -> Table:
+    relink_xml(document, table_xml, images or {}, links)
     body = document._body._element
     sect_pr = body.sectPr
     if sect_pr is not None:
@@ -704,36 +808,34 @@ def add_body(document: Document, profile: ExamProfile, blocks: list[dict], compa
     for block in blocks:
         if block["type"] == "paragraph":
             if block.get("preserve_xml") and block.get("xml") is not None:
-                insert_paragraph_xml(document, deepcopy(block["xml"]), profile, block.get("images"))
+                insert_paragraph_xml(document, deepcopy(block["xml"]), profile, block.get("images"), block.get("links"))
                 continue
             text = normalize_text(block.get("text", ""))
             if text:
-                for line in text.splitlines():
-                    text_line = normalize_text(line)
-                    if not text_line:
-                        continue
-                    p = document.add_paragraph()
-                    p.paragraph_format.space_before = Pt(0)
-                    p.paragraph_format.space_after = Pt(0)
-                    p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
-                    p.paragraph_format.line_spacing = Pt(profile.line_spacing)
-                    if looks_like_question(text_line):
-                        p.paragraph_format.first_line_indent = Twips(-280)
-                        p.paragraph_format.left_indent = Twips(280)
-                        size = profile.question_size
-                    else:
-                        p.paragraph_format.first_line_indent = Twips(0)
-                        size = profile.body_size
-                    apply_paragraph_keep_options(
-                        p,
-                        keep_next=looks_like_section_heading(text_line),
-                        keep_lines=len(text_line) <= 180,
-                    )
-                    add_styled_runs(p, block.get("runs", []), text_line, profile.font, size)
+                # 段落內的換行（Shift+Enter）保留成同一段裡的換行，不再拆段，避免整段文字被重複輸出。
+                first_line = normalize_text(text.splitlines()[0])
+                p = document.add_paragraph()
+                p.paragraph_format.space_before = Pt(0)
+                p.paragraph_format.space_after = Pt(0)
+                p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
+                p.paragraph_format.line_spacing = Pt(profile.line_spacing)
+                if looks_like_question(first_line):
+                    p.paragraph_format.first_line_indent = Twips(-280)
+                    p.paragraph_format.left_indent = Twips(280)
+                    size = profile.question_size
+                else:
+                    p.paragraph_format.first_line_indent = Twips(0)
+                    size = profile.body_size
+                apply_paragraph_keep_options(
+                    p,
+                    keep_next=looks_like_section_heading(first_line),
+                    keep_lines=len(text) <= 180,
+                )
+                add_styled_runs(p, block.get("runs", []), text, profile.font, size)
             add_block_images(document, profile, block.get("images", []), compact_level)
         elif block["type"] == "table":
             if block.get("xml") is not None:
-                insert_table_xml(document, deepcopy(block["xml"]), profile, block.get("images"), compact_level)
+                insert_table_xml(document, deepcopy(block["xml"]), profile, block.get("images"), compact_level, block.get("links"))
                 continue
             rows = block["rows"]
             cols = max(len(row) for row in rows)
@@ -795,6 +897,21 @@ def render_pdf_preview(pdf_path: Path) -> Path | None:
         return None
 
 
+def render_pdf_page_images(pdf_path: Path, max_pages: int = MAX_PREVIEW_PAGES) -> list[str]:
+    """把 PDF 前幾頁轉成 JPEG（base64），讓老師不用下載就能逐頁檢查。"""
+    try:
+        import fitz  # type: ignore
+
+        pages: list[str] = []
+        with fitz.open(str(pdf_path)) as doc:
+            for index in range(min(doc.page_count, max_pages)):
+                pix = doc.load_page(index).get_pixmap(matrix=fitz.Matrix(1.0, 1.0), alpha=False)
+                pages.append(base64.b64encode(pix.tobytes(output="jpeg", jpg_quality=80)).decode("ascii"))
+        return pages
+    except Exception:
+        return []
+
+
 def compact_profile(profile: ExamProfile, level: int) -> ExamProfile:
     if level <= 0:
         return profile
@@ -821,6 +938,10 @@ def build_adjustment_summary(base_profile: ExamProfile, profile: ExamProfile, st
     ]
     if stats.get("formulas") or stats.get("ruby"):
         summary.append(f"已保留特殊內容：Word 公式 {stats.get('formulas', 0)} 段、注音 ruby {stats.get('ruby', 0)} 段。")
+    if stats.get("textboxes"):
+        summary.append(f"已原樣保留文字方塊或圖案 {stats['textboxes']} 段，請下載後確認位置沒有重疊。")
+    if stats.get("objects"):
+        summary.append(f"已將 MathType 公式或舊式圖片物件 {stats['objects']} 段轉成圖片保留，列印效果不變但無法在輸出檔中編輯。")
     if compact_level <= 0:
         summary.append("兩頁鎖定：未啟動額外壓縮，輸出已符合目標或未設定目標頁數。")
         return summary
@@ -885,6 +1006,8 @@ def build_exam_docx(source: Path, output: Path, profile: ExamProfile, form: dict
         "tables": sum(1 for b in blocks if b["type"] == "table"),
         "formulas": sum(1 for b in blocks if b.get("has_formula")),
         "ruby": sum(1 for b in blocks if b.get("has_ruby")),
+        "textboxes": sum(1 for b in blocks if b.get("has_textbox")),
+        "objects": sum(1 for b in blocks if b.get("has_object")),
         "diagnostics": analyze_layout_risks(blocks, profile),
     }
     stats["adjustments"] = build_adjustment_summary(base_profile or profile, profile, stats, compact_level)
@@ -894,6 +1017,9 @@ def build_exam_docx(source: Path, output: Path, profile: ExamProfile, form: dict
 def build_with_page_check(source: Path, output: Path, profile: ExamProfile, form: dict, target_pages: int | None = None) -> dict:
     last_error = None
     max_level = 3 if target_pages else 0
+    # .doc 只轉一次 .docx，壓縮重試時不必每一級都再轉檔。
+    if source.suffix.lower() == ".doc":
+        source = convert_doc_to_docx(source)
     for level in range(max_level + 1):
         candidate_profile = compact_profile(profile, level)
         stats = build_exam_docx(source, output, candidate_profile, form, level, profile)
@@ -912,6 +1038,7 @@ def build_with_page_check(source: Path, output: Path, profile: ExamProfile, form
                 "pdf": pdf_path.name if pdf_path else None,
                 "pdf_pages": pdf_pages,
                 "preview": preview_path.name if preview_path else None,
+                "pdf_path": pdf_path,
                 "compact_level": level,
                 "warnings": [last_error] if last_error else [],
                 "report": build_report(candidate_profile, stats, pdf_pages, target_pages, level),
@@ -958,7 +1085,7 @@ def analyze():
     file = request.files.get("file")
     if not file or not allowed_file(file.filename):
         return error_response("請上傳 .doc 或 .docx 檔案。", 400, "INVALID_FILE")
-    job_id, upload_dir, _generated_dir = create_job_dirs()
+    job_id, upload_dir, generated_dir = create_job_dirs()
     upload_path = upload_dir / safe_upload_name(file.filename)
     file.save(upload_path)
     try:
@@ -981,6 +1108,9 @@ def analyze():
         )
     except Exception as exc:
         return error_response("分析失敗，請確認 Word 檔沒有加密或損毀。", 400, "ANALYZE_FAILED", [str(exc)])
+    finally:
+        # 分析不需要留下任何檔案，回應後立即刪除。
+        remove_job(job_id)
 
 
 @app.post("/api/convert")
@@ -1003,26 +1133,61 @@ def convert():
     target_pages_raw = request.form.get("target_pages", "").strip()
     target_pages = int(target_pages_raw) if target_pages_raw.isdigit() else None
 
+    started = time.time()
     try:
         result = build_with_page_check(upload_path, output_path, PROFILES[profile_key], request.form, target_pages)
     except Exception as exc:
+        remove_job(job_id)
         return error_response("轉換失敗。請確認檔案沒有加密、損毀，或嘗試先移除大型圖片後再上傳。", 400, "CONVERT_FAILED", [str(exc)])
+    finally:
+        # 原始上傳檔用完就刪，不在伺服器留存考卷。
+        shutil.rmtree(upload_dir, ignore_errors=True)
 
-    return jsonify(
-        {
-            "ok": True,
-            "job_id": job_id,
-            "expires_in_seconds": JOB_TTL_SECONDS,
-            "download": public_file_path("download", job_id, out_name),
-            "pdf": public_file_path("download", job_id, result["pdf"]) if result["pdf"] else None,
-            "preview": public_file_path("preview", job_id, result["preview"]) if result["preview"] else None,
-            "stats": result["stats"],
-            "pdf_pages": result["pdf_pages"],
-            "compact_level": result["compact_level"],
-            "warnings": result["warnings"],
-            "report": result["report"],
-        }
+    payload = {
+        "ok": True,
+        "job_id": job_id,
+        "expires_in_seconds": JOB_TTL_SECONDS,
+        "download": public_file_path("download", job_id, out_name),
+        "pdf": public_file_path("download", job_id, result["pdf"]) if result["pdf"] else None,
+        "preview": public_file_path("preview", job_id, result["preview"]) if result["preview"] else None,
+        "stats": result["stats"],
+        "pdf_pages": result["pdf_pages"],
+        "compact_level": result["compact_level"],
+        "warnings": result["warnings"],
+        "report": result["report"],
+        "elapsed_seconds": round(time.time() - started, 1),
+    }
+    inline = build_inline_files(output_path, result.get("pdf_path"))
+    if inline:
+        # 檔案已隨回應送到老師瀏覽器，伺服器端立即刪除，下載不會再因為換機器或過期而失敗。
+        payload["files"] = inline
+        payload["expires_in_seconds"] = 0
+        remove_job(job_id)
+    app.logger.info(
+        "convert ok profile=%s pages=%s level=%s elapsed=%.1fs inline=%s",
+        profile_key, result["pdf_pages"], result["compact_level"], time.time() - started, bool(inline),
     )
+    return jsonify(payload)
+
+
+def remove_job(job_id: str) -> None:
+    for root in (UPLOAD_DIR, GENERATED_DIR):
+        shutil.rmtree(root / job_id, ignore_errors=True)
+
+
+def build_inline_files(docx_path: Path, pdf_path: Path | None) -> dict | None:
+    total = docx_path.stat().st_size + (pdf_path.stat().st_size if pdf_path and pdf_path.exists() else 0)
+    if total > INLINE_RESULT_MAX_BYTES:
+        return None
+    files = {
+        "docx": {"name": docx_path.name, "data": base64.b64encode(docx_path.read_bytes()).decode("ascii")},
+        "pdf": None,
+        "pages": [],
+    }
+    if pdf_path and pdf_path.exists():
+        files["pdf"] = {"name": pdf_path.name, "data": base64.b64encode(pdf_path.read_bytes()).decode("ascii")}
+        files["pages"] = render_pdf_page_images(pdf_path)
+    return files
 
 
 @app.get("/download/<job_id>/<path:filename>")
@@ -1043,10 +1208,17 @@ def preview_file(job_id: str, filename: str):
 
 @app.post("/api/clear")
 def clear_generated():
-    for directory in (UPLOAD_DIR, GENERATED_DIR):
-        shutil.rmtree(directory, ignore_errors=True)
-        directory.mkdir(parents=True, exist_ok=True)
+    # 只清除「這位老師自己」的轉換檔與過期檔，不可以把其他老師正在下載的檔案一起刪掉。
+    job_id = (request.form.get("job_id") or request.args.get("job_id") or "").strip()
+    if re.fullmatch(r"[0-9a-f]{32}", job_id):
+        remove_job(job_id)
+    cleanup_expired_jobs()
     return jsonify({"ok": True})
+
+
+@app.get("/api/health")
+def health():
+    return jsonify({"ok": True, "version": load_app_version(), "libreoffice": bool(find_soffice())})
 
 
 if __name__ == "__main__":

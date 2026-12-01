@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import sys
 from pathlib import Path
@@ -56,14 +57,26 @@ def main() -> int:
     convert_json = convert.json()
     if not convert_json.get("ok"):
         raise RuntimeError(f"轉換失敗：{convert_json}")
-    for key in ("download", "pdf"):
-        url = convert_json.get(key)
-        if not url:
-            raise RuntimeError(f"缺少 {key} 下載連結：{convert_json}")
-        res = requests.get(f"{api}{url}", timeout=120)
-        res.raise_for_status()
-        if len(res.content) < 1024:
-            raise RuntimeError(f"{key} 檔案太小，可能輸出失敗")
+    inline = convert_json.get("files")
+    if inline:
+        # 新版：DOCX / PDF / 頁面預覽直接放在回應裡（base64），伺服器不留檔。
+        docx = base64.b64decode(inline["docx"]["data"])
+        if not docx.startswith(b"PK") or len(docx) < 1024:
+            raise RuntimeError("回應中的 DOCX 不正確")
+        pdf = base64.b64decode((inline.get("pdf") or {}).get("data", ""))
+        if not pdf.startswith(b"%PDF"):
+            raise RuntimeError("回應中的 PDF 不正確")
+        if not inline.get("pages"):
+            raise RuntimeError("回應中缺少頁面預覽圖")
+    else:
+        for key in ("download", "pdf"):
+            url = convert_json.get(key)
+            if not url:
+                raise RuntimeError(f"缺少 {key} 下載連結：{convert_json}")
+            res = requests.get(f"{api}{url}", timeout=120)
+            res.raise_for_status()
+            if len(res.content) < 1024:
+                raise RuntimeError(f"{key} 檔案太小，可能輸出失敗")
 
     print(json.dumps({
         "ok": True,
@@ -71,6 +84,9 @@ def main() -> int:
         "blocks": analyze_json.get("blocks"),
         "pdf_pages": convert_json.get("pdf_pages"),
         "job_id": convert_json.get("job_id"),
+        "inline_files": bool(inline),
+        "preview_pages": len((inline or {}).get("pages", [])),
+        "elapsed_seconds": convert_json.get("elapsed_seconds"),
     }, ensure_ascii=False, indent=2))
     return 0
 

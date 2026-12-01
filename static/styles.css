@@ -115,6 +115,18 @@ h3 {
   border: 2px dashed #a9b8ae;
   background: #f7faf7;
   cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.dropzone:hover,
+.dropzone.dragging {
+  border-color: var(--accent);
+  background: #e9f4ee;
+}
+
+.dropzone:focus-within {
+  outline: 3px solid rgba(36, 107, 84, 0.35);
+  outline-offset: 2px;
 }
 
 .dropzone input {
@@ -337,8 +349,52 @@ input[type="text"],
   background: #fff;
 }
 
+.page-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.page-thumb {
+  margin: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.page-thumb img {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--line);
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.page-thumb a:hover img,
+.page-thumb a:focus-visible img {
+  border-color: var(--accent);
+}
+
+.page-thumb figcaption {
+  font-size: 0.85rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+.privacy-note {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 .report[hidden],
 .pdf-preview[hidden],
+.page-gallery[hidden],
 .page-badge[hidden] {
   display: none;
 }
