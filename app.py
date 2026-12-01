@@ -390,7 +390,43 @@ def find_soffice() -> str | None:
     return None
 
 
+_USAGE_LOCK = threading.Lock()
+_ACTIVE_JOBS = {"analyze": 0, "convert": 0}
+_LO_TIMER = threading.local()
+
+
+def track_active(kind: str, delta: int) -> int:
+    """回傳變動後同一台機器上正在處理的件數，用來判斷變慢是不是因為大家同時轉檔。"""
+    with _USAGE_LOCK:
+        _ACTIVE_JOBS[kind] = max(0, _ACTIVE_JOBS[kind] + delta)
+        return _ACTIVE_JOBS["analyze"] + _ACTIVE_JOBS["convert"]
+
+
+def reset_lo_timer() -> None:
+    _LO_TIMER.seconds = 0.0
+    _LO_TIMER.runs = 0
+
+
+def log_usage(event: str, **fields) -> None:
+    """每次使用寫一行 JSON 到標準輸出，Cloud Logging 會解析成 jsonPayload。
+
+    只記數字與設定（耗時、頁數、檔案大小、同時處理件數），不記檔名、教師姓名或考卷內容。
+    """
+    record = {"severity": "INFO", "message": f"usage {event}", "event": event}
+    record.update({key: value for key, value in fields.items() if value is not None})
+    print(json.dumps(record, ensure_ascii=False), flush=True)
+
+
 def convert_with_libreoffice(path: Path, target_ext: str) -> Path:
+    lo_started = time.time()
+    try:
+        return _convert_with_libreoffice(path, target_ext)
+    finally:
+        _LO_TIMER.seconds = getattr(_LO_TIMER, "seconds", 0.0) + (time.time() - lo_started)
+        _LO_TIMER.runs = getattr(_LO_TIMER, "runs", 0) + 1
+
+
+def _convert_with_libreoffice(path: Path, target_ext: str) -> Path:
     soffice = find_soffice()
     if not soffice:
         raise RuntimeError("線上轉檔需要 LibreOffice；目前執行環境找不到 soffice/libreoffice。")
@@ -1313,6 +1349,10 @@ def analyze():
     job_id, upload_dir, generated_dir = create_job_dirs()
     upload_path = upload_dir / safe_upload_name(file.filename)
     file.save(upload_path)
+    started = time.time()
+    busy = track_active("analyze", 1)
+    reset_lo_timer()
+    usage = {"ext": Path(file.filename).suffix.lower(), "in_kb": round(upload_path.stat().st_size / 1024), "busy": busy}
     try:
         read_path = prepare_source(upload_path)
         blocks = iter_docx_blocks(read_path)
@@ -1320,6 +1360,8 @@ def analyze():
         profile_key = request.form.get("profile", "b4-horizontal")
         profile = PROFILES.get(profile_key, PROFILES["b4-horizontal"])
         diagnostics = analyze_layout_risks(blocks, profile)
+        log_usage("analyze", ok=True, blocks=len(blocks), elapsed=round(time.time() - started, 2),
+                  lo_seconds=round(_LO_TIMER.seconds, 2), **usage)
         return jsonify(
             {
                 "ok": True,
@@ -1332,9 +1374,11 @@ def analyze():
             }
         )
     except Exception as exc:
+        log_usage("analyze", ok=False, code="ANALYZE_FAILED", elapsed=round(time.time() - started, 2), **usage)
         notify_server_error("分析原始檔失敗", "ANALYZE_FAILED", exc, file=file)
         return error_response("分析失敗，請確認 Word 檔沒有加密或損毀。", 400, "ANALYZE_FAILED", [str(exc)])
     finally:
+        track_active("analyze", -1)
         # 分析不需要留下任何檔案，回應後立即刪除。
         remove_job(job_id)
 
@@ -1361,10 +1405,22 @@ def convert():
     target_pages = int(target_pages_raw) if target_pages_raw.isdigit() else None
 
     started = time.time()
+    busy = track_active("convert", 1)
+    reset_lo_timer()
+    usage = {
+        "profile": profile_key,
+        "target_pages": target_pages,
+        "ext": Path(file.filename).suffix.lower(),
+        "in_kb": round(upload_path.stat().st_size / 1024),
+        "busy": busy,
+    }
     try:
         result = build_with_page_check(upload_path, output_path, PROFILES[profile_key], request.form, target_pages)
     except Exception as exc:
         remove_job(job_id)
+        track_active("convert", -1)
+        log_usage("convert", ok=False, code="CONVERT_FAILED", elapsed=round(time.time() - started, 2),
+                  lo_seconds=round(_LO_TIMER.seconds, 2), lo_runs=_LO_TIMER.runs, **usage)
         notify_server_error("轉檔失敗", "CONVERT_FAILED", exc, file=file, elapsed=time.time() - started)
         return error_response("轉換失敗。請確認檔案沒有加密、損毀，或嘗試先移除大型圖片後再上傳。", 400, "CONVERT_FAILED", [str(exc)])
     finally:
@@ -1391,15 +1447,26 @@ def convert():
             "轉檔完成但 PDF 檢查失敗", "PDF_EXPORT_FAILED", detail=clean_text("；".join(result["warnings"]), 600),
             file=file, elapsed=time.time() - started,
         )
-    inline = build_inline_files(output_path, result.get("pdf_path"))
-    if inline:
-        # 檔案已隨回應送到老師瀏覽器，伺服器端立即刪除，下載不會再因為換機器或過期而失敗。
-        payload["files"] = inline
-        payload["expires_in_seconds"] = 0
-        remove_job(job_id)
-    app.logger.info(
-        "convert ok profile=%s pages=%s level=%s elapsed=%.1fs inline=%s",
-        profile_key, result["pdf_pages"], result["compact_level"], time.time() - started, bool(inline),
+    try:
+        out_kb = round(output_path.stat().st_size / 1024)
+        pdf_path = result.get("pdf_path")
+        pdf_kb = round(pdf_path.stat().st_size / 1024) if pdf_path and pdf_path.exists() else None
+        inline = build_inline_files(output_path, pdf_path)
+        if inline:
+            # 檔案已隨回應送到老師瀏覽器，伺服器端立即刪除，下載不會再因為換機器或過期而失敗。
+            payload["files"] = inline
+            payload["expires_in_seconds"] = 0
+            remove_job(job_id)
+    finally:
+        track_active("convert", -1)
+    stats = result["stats"]
+    log_usage(
+        "convert", ok=True, elapsed=round(time.time() - started, 2),
+        lo_seconds=round(_LO_TIMER.seconds, 2), lo_runs=_LO_TIMER.runs,
+        pdf_pages=result["pdf_pages"], compact_level=result["compact_level"],
+        out_kb=out_kb, pdf_kb=pdf_kb, inline=bool(inline), warnings=len(result["warnings"]),
+        paragraphs=stats.get("paragraphs"), tables=stats.get("tables"), formulas=stats.get("formulas"),
+        textboxes=stats.get("textboxes"), objects=stats.get("objects"), **usage,
     )
     return jsonify(payload)
 

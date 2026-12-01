@@ -59,6 +59,20 @@ webhook 網址只放在 GCP Secret Manager（`photopoet-ha364` 專案的 `EXAM_F
 
 所有 `POST /api/*` 只接受 `Origin` 為 `https://cagoooo.github.io` 或本機 `http://localhost`／`http://127.0.0.1`（任意埠）的請求，其餘一律回 `403 ORIGIN_NOT_ALLOWED`、伺服器不處理，並發「⛔ 被擋下的呼叫」通知（同一來源 30 分鐘一次）。Cloud Run **不要**再設定 `ALLOW_ANY_ORIGIN`（已移除）。用程式測試線上 API 時請帶 `Origin: https://cagoooo.github.io` 標頭（`scripts/e2e_online_api.py` 已內建）。
 
+## 後端規格與使用統計
+
+Cloud Run 服務 `exam-format-api`（`photopoet-ha364`、`asia-east1`）設定為 **2 vCPU、2GiB 記憶體**、每台同時處理 4 件、最多 3 台（2026-12-01 由 1 vCPU／1GiB 調高，因為 2～3 位老師同時轉檔時單次曾慢到 58 秒）。後端沒有 CI，修改 `app.py` 後要手動部署：
+
+```powershell
+gcloud run deploy exam-format-api --source . --region=asia-east1 --project=photopoet-ha364 --account=ipad@mail2.smes.tyc.edu.tw --cpu=2 --memory=2Gi
+```
+
+每次分析／轉檔會寫一行 `usage analyze`／`usage convert` 的 JSON 紀錄（耗時、LibreOffice 耗時與次數、頁數、壓縮等級、檔案大小 KB、段落／表格／公式數、同時處理件數 `busy`），**不含檔名、教師姓名與考卷內容**。查詢範例：
+
+```powershell
+gcloud logging read 'resource.labels.service_name="exam-format-api" AND jsonPayload.event="convert"' --project=photopoet-ha364 --account=ipad@mail2.smes.tyc.edu.tw --limit=200 --format=json
+```
+
 ## 社群分享與 GitHub Pages
 
 OG 圖片位於：
