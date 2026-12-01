@@ -112,19 +112,36 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 
 
+ALLOWED_ORIGINS = {"https://cagoooo.github.io"}
+_LOCAL_ORIGIN = re.compile(r"^http://(localhost|127\.0\.0\.1)(:\d+)?$")
+
+
+def origin_allowed(origin: str | None) -> bool:
+    """只允許正式網站與本機開發呼叫 API。"""
+    return bool(origin) and (origin in ALLOWED_ORIGINS or bool(_LOCAL_ORIGIN.match(origin)))
+
+
+@app.before_request
+def block_foreign_origins():
+    # 跨網域設定（CORS）只能讓別的網站「讀不到回應」，伺服器還是會照做；
+    # 所以 POST /api/* 在門口就檢查來源，不是正式網站來的一律不處理。
+    if request.method != "POST" or not request.path.startswith("/api/"):
+        return None
+    origin = request.headers.get("Origin")
+    if origin_allowed(origin):
+        return None
+    notify_blocked_origin(origin)
+    return error_response("這個服務只接受考卷格式自動校正系統網站的請求。", 403, "ORIGIN_NOT_ALLOWED")
+
+
 @app.after_request
 def add_cors_headers(response):
     origin = request.headers.get("Origin")
-    allowed_origins = {
-        "https://cagoooo.github.io",
-        "http://127.0.0.1:5127",
-        "http://localhost:5127",
-    }
-    if origin in allowed_origins or os.environ.get("ALLOW_ANY_ORIGIN") == "1":
-        response.headers["Access-Control-Allow-Origin"] = origin or "*"
-        response.headers["Vary"] = "Origin"
+    if origin_allowed(origin):
+        response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    response.headers["Vary"] = "Origin"
     return response
 
 
@@ -1436,6 +1453,21 @@ def clear_generated():
 @app.get("/api/health")
 def health():
     return jsonify({"ok": True, "version": load_app_version(), "libreoffice": bool(find_soffice())})
+
+
+def notify_blocked_origin(origin: str | None) -> None:
+    source = clean_text(origin, 120) or "（沒有來源標記，可能是程式直接呼叫）"
+    if rate_limited(f"blocked:{client_ip()}", 1, 600) or recently_alerted(f"blocked|{source}", 1800):
+        return
+    send_google_chat(
+        [
+            f"⛔ *被擋下的呼叫｜{APP_TITLE}*",
+            f"🚪 來源網站：{source}",
+            f"🔗 呼叫的功能：{clean_text(request.path, 60)}",
+            "💡 不是從正式網站來的請求，已拒絕且沒有處理；同一來源 30 分鐘內只通知一次。",
+        ]
+        + request_context_lines()
+    )
 
 
 def notify_invalid_upload(file) -> None:

@@ -55,6 +55,10 @@ webhook 網址只放在 GCP Secret Manager（`photopoet-ha364` 專案的 `EXAM_F
 
 相關 API：`POST /api/feedback`（老師回報）、`POST /api/client-error`（網頁端錯誤）；轉檔失敗由後端自動通知。
 
+## 來源限制（防止其他網站盜用）
+
+所有 `POST /api/*` 只接受 `Origin` 為 `https://cagoooo.github.io` 或本機 `http://localhost`／`http://127.0.0.1`（任意埠）的請求，其餘一律回 `403 ORIGIN_NOT_ALLOWED`、伺服器不處理，並發「⛔ 被擋下的呼叫」通知（同一來源 30 分鐘一次）。Cloud Run **不要**再設定 `ALLOW_ANY_ORIGIN`（已移除）。用程式測試線上 API 時請帶 `Origin: https://cagoooo.github.io` 標頭（`scripts/e2e_online_api.py` 已內建）。
+
 ## 社群分享與 GitHub Pages
 
 OG 圖片位於：

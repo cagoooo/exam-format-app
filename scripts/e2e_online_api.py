@@ -10,6 +10,8 @@ import requests
 
 
 DEFAULT_API = "https://exam-format-api-142975838924.asia-east1.run.app"
+# 後端只接受正式網站來源的 POST，測試時要帶上同樣的 Origin。
+HEADERS = {"Origin": "https://cagoooo.github.io"}
 
 
 def pick_sample(source_dir: Path) -> Path:
@@ -39,6 +41,7 @@ def main() -> int:
         analyze = requests.post(
             f"{api}/api/analyze",
             files={"file": (sample.name, file, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            headers=HEADERS,
             timeout=120,
         )
     analyze.raise_for_status()
@@ -51,6 +54,7 @@ def main() -> int:
             f"{api}/api/convert",
             data={"profile": "b4-horizontal", "target_pages": "2", "subject": "國語", "teacher": "阿凱老師"},
             files={"file": (sample.name, file, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            headers=HEADERS,
             timeout=300,
         )
     convert.raise_for_status()
