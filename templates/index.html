@@ -18,9 +18,10 @@
         location.replace(location.href.split("#")[0] + sep + "openExternalBrowser=1" + location.hash);
         return;
       }
-      if (!isOtherInApp) return;
+      if (!isOtherInApp && !isLine) return;
 
-      var appName = /Barcelona/i.test(ua) ? "Threads"
+      var appName = isLine ? "LINE"
+        : /Barcelona/i.test(ua) ? "Threads"
         : /Instagram/i.test(ua) ? "Instagram"
         : /MicroMessenger/i.test(ua) ? "微信"
         : /Messenger/i.test(ua) ? "Messenger"
