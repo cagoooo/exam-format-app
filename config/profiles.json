@@ -1,4 +1,28 @@
 {
+  "b4-vertical-single": {
+    "label": "B4 直式單欄",
+    "width": 14572,
+    "height": 20639,
+    "margins": {
+      "top": 850,
+      "right": 850,
+      "bottom": 850,
+      "left": 850
+    },
+    "columns": 1,
+    "column_space": 0,
+    "column_separator": false,
+    "header_footer": [
+      851,
+      567
+    ],
+    "title_size": 16,
+    "body_size": 11,
+    "question_size": 11,
+    "line_spacing": 15,
+    "table_font_size": 9,
+    "font": "標楷體"
+  },
   "b4-horizontal": {
     "label": "B4 橫式雙欄",
     "width": 14572,

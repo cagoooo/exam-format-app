@@ -687,7 +687,7 @@ def analyze_layout_risks(blocks: list[dict], profile: ExamProfile, limit: int = 
             if block.get("has_ruby"):
                 risks.append((55, f"第 {paragraph_index} 段含國語注音 ruby，已保留注音 XML；注音會增加行高，可能影響頁數。"))
             if block.get("has_textbox"):
-                risks.append((75, f"第 {paragraph_index} 段含文字方塊或圖案，已原樣保留；文字方塊位置不會隨雙欄重新排列，請下載後檢查是否重疊。"))
+                risks.append((75, f"第 {paragraph_index} 段含文字方塊或圖案，已原樣保留；文字方塊位置不會隨版面重新排列，請下載後檢查是否重疊。"))
             if block.get("has_object"):
                 risks.append((50, f"第 {paragraph_index} 段含 MathType 公式或舊式圖片物件，已轉成圖片保留；輸出檔中無法再雙擊編輯，要修改請改原始檔。"))
             for image in block.get("images", []):
@@ -1216,7 +1216,7 @@ def compact_profile(profile: ExamProfile, level: int) -> ExamProfile:
         question_size=max(9, profile.question_size - level),
         table_font_size=max(8, profile.table_font_size - level),
         line_spacing=max(12, profile.line_spacing - level),
-        column_space=max(320, profile.column_space - 25 * level),
+        column_space=max(320, profile.column_space - 25 * level) if profile.columns > 1 else 0,
     )
 
 
@@ -1267,7 +1267,7 @@ def build_report(profile: ExamProfile, stats: dict, pdf_pages: int | None, targe
     report = [
         f"套用模板：{profile.label}",
         f"頁面尺寸：{profile.width} x {profile.height} twips",
-        f"雙欄設定：{profile.columns} 欄，欄距 {profile.column_space} twips",
+        (f"欄數設定：{profile.columns} 欄，欄距 {profile.column_space} twips" if profile.columns > 1 else "欄數設定：1 欄"),
         f"內容統計：段落 {stats['paragraphs']}，表格 {stats['tables']}",
     ]
     if stats.get("formulas") or stats.get("ruby"):

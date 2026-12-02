@@ -154,7 +154,7 @@
             <label class="profile-card">
               <input type="radio" name="profile" value="{{ key }}" {% if key == "b4-horizontal" %}checked{% endif %}>
               <span>{{ profile.label }}</span>
-              <small>{{ profile.columns }} 欄 · 欄距 {{ profile.column_space }} twips</small>
+              <small>{{ profile.columns }} 欄{% if profile.columns > 1 %} · 欄距 {{ profile.column_space }} twips{% else %} · 橫向文字{% endif %}</small>
             </label>
             {% endfor %}
           </div>
@@ -221,7 +221,7 @@
       <div class="rule-list">
         <p class="privacy-note">🔒 考卷只用於這次轉換：轉換完成後，伺服器上的原始檔與結果會立即刪除（超過 24MB 的大檔最多保留 30 分鐘供下載），不會長期保存。</p>
         <h3>固定規則</h3>
-        <p>A3/B4/A4 頁面尺寸、雙欄、欄距、頁邊距、表頭、中文字型、段落行距與題號縮排會重新套用；若可匯出 PDF，會同步檢查頁數。</p>
+        <p>A3/B4/A4 頁面尺寸、欄數、欄距、頁邊距、表頭、中文字型、段落行距與題號縮排會重新套用；若可匯出 PDF，會同步檢查頁數。</p>
       </div>
     </aside>
   </main>

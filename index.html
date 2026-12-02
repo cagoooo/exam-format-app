@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-Hant" data-app-version="2026.12.02-3">
+<html lang="zh-Hant" data-app-version="2026.12.02-4">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -114,7 +114,7 @@
   <meta name="twitter:title" content="考卷格式自動校正系統">
   <meta name="twitter:description" content="固定版面、頁數檢查、Word 與 PDF 輸出的考卷格式標準化工具。">
   <meta name="twitter:image" content="https://cagoooo.github.io/exam-format-app/static/assets/og-exam-format.png?v=20260706-og1">
-  <link rel="stylesheet" href="static/styles.css?v=2026.12.02-3">
+  <link rel="stylesheet" href="static/styles.css?v=2026.12.02-4">
   <script>
     window.EXAM_FORMAT_API_BASE = "https://exam-format-api-142975838924.asia-east1.run.app";
   </script>
@@ -149,6 +149,11 @@
               <input type="radio" name="profile" value="b4-vertical">
               <span>B4 直式雙欄</span>
               <small>2 欄 · 直式評量範本</small>
+            </label>
+            <label class="profile-card">
+              <input type="radio" name="profile" value="b4-vertical-single">
+              <span>B4 直式單欄</span>
+              <small>1 欄 · 橫向文字</small>
             </label>
             <label class="profile-card">
               <input type="radio" name="profile" value="a4-horizontal">
@@ -234,7 +239,7 @@
       <div class="rule-list">
         <p class="privacy-note">🔒 考卷只用於這次轉換：轉換完成後，伺服器上的原始檔與結果會立即刪除（超過 24MB 的大檔最多保留 30 分鐘供下載），不會長期保存。</p>
         <h3>固定規則</h3>
-        <p>A3/B4/A4 頁面尺寸、雙欄、欄距、頁邊距、表頭、中文字型、段落行距與題號縮排會重新套用；轉換後會同步檢查 PDF 頁數。</p>
+        <p>A3/B4/A4 頁面尺寸、欄數、欄距、頁邊距、表頭、中文字型、段落行距與題號縮排會重新套用；轉換後會同步檢查 PDF 頁數。</p>
       </div>
     </aside>
   </main>
@@ -249,7 +254,7 @@
         </div>
       </div>
       <ul class="footer-points">
-        <li><span class="fp-icon" aria-hidden="true">📐</span><div><strong>四種固定版面</strong><small>B4／A4 橫式、直式雙欄，欄距與邊界一次套好</small></div></li>
+        <li><span class="fp-icon" aria-hidden="true">📐</span><div><strong>多種固定版面</strong><small>A3／B4／A4 雙欄與 B4 直式單欄，邊界一次套好</small></div></li>
         <li><span class="fp-icon" aria-hidden="true">📄</span><div><strong>Word 與 PDF 輸出</strong><small>校正後的 DOCX 與 PDF 都能直接下載</small></div></li>
         <li><span class="fp-icon" aria-hidden="true">🔍</span><div><strong>頁數檢查</strong><small>轉換後自動核對 PDF 頁數，並預覽第一頁</small></div></li>
       </ul>
@@ -257,11 +262,11 @@
     <div class="footer-bottom">
       <p class="site-credit">Made with <span class="site-credit__heart" aria-label="愛心">❤️</span> by
         <a href="https://cagoooo.github.io/Akai/" target="_blank" rel="noopener noreferrer" title="阿凱老師教育科技創新專區" class="site-credit__author">阿凱老師</a><span class="footer-school"><span class="footer-dot" aria-hidden="true">・</span>桃園市龍潭區石門國民小學</span></p>
-      <p class="version-tag">v2026.12.02-3</p>
+      <p class="version-tag">v2026.12.02-4</p>
     </div>
   </footer>
-  <script src="static/feedback.js?v=2026.12.02-3"></script>
-  <script src="static/app.js?v=2026.12.02-3"></script>
-  <script src="static/sw-update.js?v=2026.12.02-3"></script>
+  <script src="static/feedback.js?v=2026.12.02-4"></script>
+  <script src="static/app.js?v=2026.12.02-4"></script>
+  <script src="static/sw-update.js?v=2026.12.02-4"></script>
 </body>
 </html>
