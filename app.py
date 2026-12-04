@@ -1942,7 +1942,7 @@ def build_daily_summary(day, fetch=fetch_log_entries) -> list[str]:
             if payload.get("event") == "warmup":
                 warmups.append(payload)
             elif payload.get("from_site") and payload.get("event") in ("analyze", "convert"):
-                usage.append(payload)
+                usage.append({**payload, "_time": parse_log_time(entry.get("timestamp", "")).astimezone(TAIPEI_TZ)})
 
     blocked = sum(1 for r in requests_ if r["status"] == 403)
     teacher = [r for r in requests_ if r["from_site"] and r["status"] != 403]
@@ -1961,6 +1961,15 @@ def build_daily_summary(day, fetch=fetch_log_entries) -> list[str]:
         lines.append("😴 這一天沒有老師使用。")
     else:
         lines.append(f"📝 轉檔 {len(converts)} 次：成功 {len(convert_ok)}、失敗 {len(converts) - len(convert_ok)}｜分析 {len(analyzes)} 次")
+        # 回應 200 只代表老師拿到 Word；PDF 匯出或頁數檢查失敗時統計紀錄會有 warnings，要另外列出來，不能當成完全成功。
+        pdf_missing = sorted(
+            (u for u in usage if u.get("event") == "convert" and u.get("ok") and (u.get("warnings") or 0) > 0),
+            key=lambda u: u["_time"],
+        )
+        if pdf_missing:
+            times = "、".join(u["_time"].strftime("%H:%M") for u in pdf_missing[:6])
+            more = " 等" if len(pdf_missing) > 6 else ""
+            lines.append(f"📄 其中 PDF 沒產出 {len(pdf_missing)} 次（老師只拿到 Word）：{times}{more}")
         lines.append(f"👥 不同網路位址約 {len(ips)} 個（同校老師常共用同一個）")
         if convert_ok:
             latencies = [r["latency"] for r in convert_ok]

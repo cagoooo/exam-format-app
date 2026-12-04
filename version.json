@@ -1,4 +1,4 @@
 {
-  "version": "2026.12.04-1",
-  "notes": "修正含公式圖片的考卷轉 PDF 時 LibreOffice 打不開"
+  "version": "2026.12.05-1",
+  "notes": "晨間報告另外列出 PDF 沒產出的次數"
 }
