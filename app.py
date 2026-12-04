@@ -857,7 +857,9 @@ def add_image_part(document: Document, image: dict) -> str:
         return rel_id
     except Exception:
         ext = Path(image.get("filename") or "image.bin").suffix.lower() or ".bin"
-        partname = document.part.package.next_partname(f"/word/media/image%d{ext}")
+        # 不能用 image%d 命名：python-docx 自己的圖片編號看不到這些檔案，之後的 PNG 會撞到同一個檔名，
+        # 產生兩個同名檔，LibreOffice 會整份打不開（source file could not be loaded）。
+        partname = document.part.package.next_partname(f"/word/media/raw%d{ext}")
         part = Part(partname, image.get("content_type") or "application/octet-stream", image["blob"], document.part.package)
         return document.part.relate_to(part, RT.IMAGE)
 
