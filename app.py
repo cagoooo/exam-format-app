@@ -1718,7 +1718,21 @@ def health():
     return jsonify({"ok": True, "version": load_app_version(), "libreoffice": bool(find_soffice())})
 
 
+# 社群平台、搜尋引擎的預覽／索引爬蟲：會打開網頁並觸發暖機，照樣擋下但不通知（例：2026-12-06 meta-externalads）。
+KNOWN_CRAWLER_UA = re.compile(
+    r"facebookexternalhit|meta-externalads|meta-externalagent|facebookcatalog|Googlebot|Google-InspectionTool|"
+    r"AdsBot-Google|bingbot|Applebot|Twitterbot|LinkedInBot|Slackbot|Discordbot|TelegramBot|WhatsApp|"
+    r"Line-Poker|LineBot|YandexBot|Baiduspider|DuckDuckBot|PetalBot|GPTBot|ClaudeBot|bytespider",
+    re.IGNORECASE,
+)
+
+
 def notify_blocked_origin(origin: str | None) -> None:
+    user_agent = request.headers.get("User-Agent", "")
+    if KNOWN_CRAWLER_UA.search(user_agent):
+        print(json.dumps({"severity": "INFO", "message": "blocked known crawler", "event": "crawler_blocked",
+                          "path": request.path, "ua": clean_text(user_agent, 160)}, ensure_ascii=False), flush=True)
+        return
     source = clean_text(origin, 120) or "（沒有來源標記，可能是程式直接呼叫）"
     if rate_limited(f"blocked:{client_ip()}", 1, 600) or recently_alerted(f"blocked|{source}", 1800):
         return
