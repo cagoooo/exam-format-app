@@ -272,7 +272,8 @@ input[type="text"],
   line-height: 1.5;
 }
 
-.status.busy {
+.status.busy,
+.status.warn {
   border-color: var(--warn);
   color: var(--warn);
 }

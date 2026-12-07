@@ -64,6 +64,23 @@ function setStatus(message, mode = "idle") {
   statusBox.className = `status ${mode}`;
 }
 
+function conversionStatus(json) {
+  const hasPdf = Boolean(json.files?.docx ? json.files.pdf : json.pdf);
+  const stats = `段落 ${json.stats.paragraphs}、表格 ${json.stats.tables}`;
+  const pageText = hasPdf && json.pdf_pages ? `，PDF ${json.pdf_pages} 頁` : "";
+  const compactText = json.compact_level ? `，已套用第 ${json.compact_level} 級壓縮` : "";
+  if (!hasPdf) {
+    return {
+      message: `已產出 Word 檔（${stats}），但無法產生 PDF，未能確認頁數。請先開啟 Word 檔檢查內容，確認可正常開啟後再列印。${formatExpiry(json.expires_in_seconds)}`,
+      mode: "warn",
+    };
+  }
+  return {
+    message: `轉換完成：${stats}${pageText}${compactText}。${formatExpiry(json.expires_in_seconds)}`,
+    mode: "ok",
+  };
+}
+
 function setBusy(isBusy) {
   busy = isBusy;
   [analyzeBtn, convertBtn, clearBtn].forEach((button) => {
@@ -361,9 +378,8 @@ form.addEventListener("submit", async (event) => {
   }
   lastJobId = json.job_id || "";
   const targetPages = Number(form.target_pages.value || 0);
-  const pageText = json.pdf_pages ? `，PDF ${json.pdf_pages} 頁` : "";
-  const compactText = json.compact_level ? `，已套用第 ${json.compact_level} 級壓縮` : "";
-  setStatus(`轉換完成：段落 ${json.stats.paragraphs}、表格 ${json.stats.tables}${pageText}${compactText}。${formatExpiry(json.expires_in_seconds)}`, "ok");
+  const { message, mode } = conversionStatus(json);
+  setStatus(message, mode);
 
   if (json.files?.docx) {
     // 新版：檔案已隨回應送到瀏覽器，直接在本機下載，不會因為伺服器換機器而找不到檔案。
@@ -384,7 +400,7 @@ form.addEventListener("submit", async (event) => {
       pdfPreview.hidden = false;
     }
   }
-  if (json.pdf_pages) {
+  if (mode === "ok" && json.pdf_pages) {
     const over = targetPages > 0 && json.pdf_pages > targetPages;
     const minPages = json.page_fit?.min_pages;
     pageBadge.textContent = over
