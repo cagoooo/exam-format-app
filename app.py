@@ -371,7 +371,8 @@ def notify_server_error(title: str, code: str, exc: BaseException | None = None,
     key = f"{code}|{detail[:120]}|{getattr(file, 'filename', '')}"
     if recently_alerted(key):
         return
-    hint = error_hint(detail)
+    # PDF export reads a server-generated DOCX, not the teacher's original upload.
+    hint = "" if code == "PDF_EXPORT_FAILED" else error_hint(detail)
     send_google_chat(
         [f"🔴 *{title}｜{APP_TITLE}*", f"🧩 錯誤代碼：{code}", f"🔍 細節：{detail or '（無）'}"]
         + ([f"💡 可能原因：{hint}"] if hint else [])
@@ -1357,6 +1358,18 @@ def estimate_last_page_fill(pdf_path: Path) -> float | None:
         return None
 
 
+def pdf_failure_category(exc: Exception, stage: str) -> str:
+    """Log a bounded classification, never the document name or converter output."""
+    if stage == "page_check":
+        return "page_check_failed"
+    message = str(exc).lower()
+    if "source file could not be loaded" in message:
+        return "generated_docx_unreadable"
+    if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+        return "converter_timeout"
+    return "pdf_export_failed"
+
+
 def build_page_candidate(source: Path, output: Path, profile: ExamProfile, form: dict, level: int) -> dict:
     """在獨立資料夾產生某一級壓縮的 Word 與 PDF，方便跳級嘗試後挑最適合的一份。"""
     folder = output.parent / f".level{level}"
@@ -1368,14 +1381,27 @@ def build_page_candidate(source: Path, output: Path, profile: ExamProfile, form:
     pdf_path = None
     pdf_pages = None
     error = None
+    pdf_error = None
+    stage = "export"
     try:
         pdf_path = export_docx_to_pdf(docx_path)
+        stage = "page_check"
         pdf_pages = count_pdf_pages(pdf_path)
+        if not pdf_pages:
+            raise ValueError("No pages found in generated PDF")
     except Exception as exc:
-        error = str(exc)
+        pdf_error = pdf_failure_category(exc, stage)
+        pdf_path = None
+        pdf_pages = None
+        error = {
+            "generated_docx_unreadable": "PDF 轉檔器無法讀取伺服器產生的 Word 檔，尚未確認 Word 可正常開啟。",
+            "converter_timeout": "PDF 轉檔逾時，未能確認頁數。",
+            "page_check_failed": "產生的 PDF 未通過頁數檢查，未提供下載。",
+            "pdf_export_failed": "無法產生 PDF，未能確認頁數。",
+        }[pdf_error]
     return {
         "level": level, "profile": candidate_profile, "stats": stats, "folder": folder,
-        "docx": docx_path, "pdf": pdf_path, "pdf_pages": pdf_pages, "error": error,
+        "docx": docx_path, "pdf": pdf_path, "pdf_pages": pdf_pages, "error": error, "pdf_error": pdf_error,
     }
 
 
@@ -1448,6 +1474,7 @@ def build_with_page_check(source: Path, output: Path, profile: ExamProfile, form
         "pdf_path": pdf_path,
         "compact_level": chosen["level"],
         "warnings": [chosen["error"]] if chosen["error"] else [],
+        "pdf_error": chosen["pdf_error"],
         "page_fit": page_fit,
         "report": build_report(chosen["profile"], chosen["stats"], pdf_pages, target_pages, chosen["level"], page_fit),
     }
@@ -1614,6 +1641,7 @@ def convert():
         lo_seconds=round(_LO_TIMER.seconds, 2), lo_runs=_LO_TIMER.runs,
         pdf_pages=result["pdf_pages"], compact_level=result["compact_level"],
         out_kb=out_kb, pdf_kb=pdf_kb, inline=bool(inline), warnings=len(result["warnings"]),
+        pdf_error=result["pdf_error"],
         paragraphs=stats.get("paragraphs"), tables=stats.get("tables"), formulas=stats.get("formulas"),
         textboxes=stats.get("textboxes"), objects=stats.get("objects"), **usage,
     )
