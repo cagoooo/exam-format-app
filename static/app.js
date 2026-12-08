@@ -107,6 +107,36 @@ function currentFormData() {
   return data;
 }
 
+const FILE_UNREADABLE_MESSAGE = "讀不到剛剛選的檔案，所以還沒有上傳。請再選一次檔案；若仍失敗，請先把 Word 檔下載到這台手機或電腦，再從「下載」資料夾選取。";
+
+// 手機從雲端硬碟、LINE 等處選的檔案，之後可能讀不到（權限失效或內容被改過），直接上傳會瞬間失敗，
+// 看起來像連不上伺服器。所以上傳前先把整份讀進記憶體，讀不到就明講要重新選檔。
+async function readUploadData() {
+  const data = currentFormData();
+  const file = fileInput.files[0];
+  const startedAt = Date.now();
+  try {
+    const content = await file.arrayBuffer();
+    if (content.byteLength !== file.size) throw new Error(`size mismatch ${content.byteLength}/${file.size}`);
+    data.set("file", new File([content], file.name, { type: file.type }));
+  } catch (error) {
+    const wrapped = new Error(FILE_UNREADABLE_MESSAGE);
+    wrapped.kind = "file";
+    wrapped.raw = `${error.name || "Error"}: ${error.message || ""}`.slice(0, 200);
+    wrapped.elapsedMs = Date.now() - startedAt;
+    wrapped.online = navigator.onLine;
+    throw wrapped;
+  }
+  return data;
+}
+
+// 清掉讀不到的檔案，老師再選同一個檔案時瀏覽器才會重新讀取。
+function forgetUnreadableFile(error) {
+  if (error.kind !== "file") return;
+  fileInput.value = "";
+  fileLabel.textContent = "請重新選擇考卷 Word 檔";
+}
+
 async function fetchWithTimeout(url, options = {}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -319,13 +349,15 @@ analyzeBtn.addEventListener("click", async () => {
   const stop = startProgress("正在分析原始檔內容…", "通常 1～5 秒");
   let res, json;
   try {
-    res = await fetchWithTimeout(apiUrl("/api/analyze"), { method: "POST", body: currentFormData() });
+    const body = await readUploadData();
+    res = await fetchWithTimeout(apiUrl("/api/analyze"), { method: "POST", body });
     json = await readJsonResponse(res);
   } catch (error) {
     stop();
     setBusy(false);
     setStatus(`${error.message || "分析失敗。"}${HELP_HINT}`, "error");
     reportFailure("analyze", { error });
+    forgetUnreadableFile(error);
     return;
   }
   stop();
@@ -359,13 +391,15 @@ form.addEventListener("submit", async (event) => {
   const stop = startProgress("正在套用固定格式並產生 Word 與 PDF…", "通常 5～30 秒，請勿關閉頁面");
   let res, json;
   try {
-    res = await fetchWithTimeout(apiUrl("/api/convert"), { method: "POST", body: currentFormData() });
+    const body = await readUploadData();
+    res = await fetchWithTimeout(apiUrl("/api/convert"), { method: "POST", body });
     json = await readJsonResponse(res);
   } catch (error) {
     stop();
     setBusy(false);
     setStatus(`${error.message || "轉換失敗。"}${HELP_HINT}`, "error");
     reportFailure("convert", { error });
+    forgetUnreadableFile(error);
     return;
   }
   stop();

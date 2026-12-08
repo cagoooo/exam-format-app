@@ -215,6 +215,7 @@ CLIENT_ERROR_KINDS = {
     "timeout": "等待逾時",
     "server": "伺服器回應異常",
     "script": "網頁程式錯誤",
+    "file": "手機或電腦讀不到所選檔案",
 }
 CLIENT_ACTIONS = {"analyze": "分析原始檔", "convert": "校正並輸出", "clear": "清除", "page": "瀏覽網頁", "feedback": "送出回報"}
 PAGE_STATES = {"visible": "一直在前景", "hidden": "失敗時在背景", "went-hidden": "途中曾切到背景（切 App、鎖螢幕）"}
