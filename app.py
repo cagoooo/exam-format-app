@@ -1079,6 +1079,21 @@ def add_exam_header(document: Document, profile: ExamProfile, form: dict) -> Non
 
     table = document.add_table(rows=2, cols=8)
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    # The table lives inside one text column, not across the whole page.
+    # Explicit grid and cell widths prevent LibreOffice expanding it past the page.
+    section = document.sections[0]
+    cols = section._sectPr.xpath("./w:cols")
+    count = int(cols[0].get(qn("w:num")) or 1) if cols else 1
+    spacing = int(cols[0].get(qn("w:space")) or 0) if cols else 0
+    available = section.page_width.twips - section.left_margin.twips - section.right_margin.twips
+    column_width = (available - spacing * (count - 1)) // count
+    cell_width = column_width // 8
+    table.autofit = False
+    for column in table.columns:
+        column.width = Twips(cell_width)
+    for row in table.rows:
+        for cell in row.cells:
+            cell.width = Twips(cell_width)
     table.style = "Table Grid"
     headers = ["科別", "命題教師", "班級", "座號", "姓名", "時間", "成績", "家長簽章"]
     values = [subject, teacher, f"{grade} {class_name}", "號", "", duration, "分", ""]
