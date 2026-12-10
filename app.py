@@ -1234,6 +1234,11 @@ def compact_profile(profile: ExamProfile, level: int) -> ExamProfile:
 
 
 def build_adjustment_summary(base_profile: ExamProfile, profile: ExamProfile, stats: dict, compact_level: int) -> list[str]:
+    if stats.get("preserved"):
+        summary = ["這份考卷已有圖片或公式物件，保留原本的排版（題號、空白作答區、圖的位置），只套用紙張大小、頁邊距、欄距與中文字型。"]
+        if compact_level > 0:
+            summary.append("頁數鎖定：只縮小頁邊距與欄距，字級與行距維持原樣。")
+        return summary
     summary = [
         "已重新套用固定頁面、欄距、頁邊距、中文字型、題號縮排與 PDF 頁數檢查。",
         "已套用大題不斷頁：大題標題盡量與下一段同頁，短題目段落盡量不拆行，表格列盡量不跨頁切開。",
@@ -1307,16 +1312,61 @@ def build_report(profile: ExamProfile, stats: dict, pdf_pages: int | None, targe
     return report
 
 
+# 有圖片、圖形、公式物件或文字方塊的考卷，視為老師已經排好版：重新打字會丟掉空白作答區、自動題號與圖的相對位置。
+LAYOUT_OBJECT_XPATH = ".//wp:inline | .//wp:anchor | .//w:object | .//w:pict | .//w:txbxContent"
+
+
+def has_finished_layout(document: Document) -> bool:
+    return bool(document.element.body.xpath(LAYOUT_OBJECT_XPATH))
+
+
+def has_own_title(document: Document) -> bool:
+    """開頭幾行已經有校名與評量名稱時，不再插入系統表頭，避免出現兩個標題。"""
+    head = "".join(p.text for p in document.paragraphs[:6])
+    return bool(re.search(r"(國民小學|國小|國中|中學)", head) and re.search(r"(評量|考|測驗|試卷)", head))
+
+
+def build_preserved_docx(source: Path, output: Path, profile: ExamProfile, form: dict) -> None:
+    """沿用原檔內容與排版，只套用紙張大小、邊界、欄距與中文字型。"""
+    document = Document(str(source))
+    for section in document.sections:
+        section.page_width = Twips(profile.width)
+        section.page_height = Twips(profile.height)
+        section.top_margin = Twips(profile.margins["top"])
+        section.right_margin = Twips(profile.margins["right"])
+        section.bottom_margin = Twips(profile.margins["bottom"])
+        section.left_margin = Twips(profile.margins["left"])
+        # 單欄的標題區維持單欄，只調整原本就分欄的區段。
+        for cols in section._sectPr.xpath("./w:cols"):
+            if int(cols.get(qn("w:num")) or 1) > 1:
+                cols.set(qn("w:num"), str(profile.columns))
+                cols.set(qn("w:space"), str(profile.column_space))
+    for fonts in document.element.body.xpath(".//w:rFonts[@w:eastAsia]"):
+        fonts.set(qn("w:eastAsia"), profile.font)
+    if not has_own_title(document):
+        body = document.element.body
+        before = len(body)
+        add_exam_header(document, profile, form)
+        added = list(body)[before - 1:-1]  # 新內容接在最後的 sectPr 之前
+        for index, element in enumerate(added):
+            body.insert(index, element)
+    document.save(str(output))
+
+
 def build_exam_docx(source: Path, output: Path, profile: ExamProfile, form: dict, compact_level: int = 0, base_profile: ExamProfile | None = None) -> dict:
     source_for_read = prepare_source(source)
     blocks = iter_docx_blocks(source_for_read)
+    preserved = has_finished_layout(Document(str(source_for_read)))
     document = Document()
     set_document_defaults(document, profile)
     set_section(profile, document)
     add_exam_header(document, profile, form)
     add_body(document, profile, blocks, compact_level)
     add_document_guards(document)
-    document.save(str(output))
+    if preserved:
+        build_preserved_docx(source_for_read, output, profile, form)
+    else:
+        document.save(str(output))
     stats = {
         "paragraphs": sum(1 for b in blocks if b["type"] == "paragraph"),
         "tables": sum(1 for b in blocks if b["type"] == "table"),
@@ -1326,6 +1376,9 @@ def build_exam_docx(source: Path, output: Path, profile: ExamProfile, form: dict
         "objects": sum(1 for b in blocks if b.get("has_object")),
         "diagnostics": analyze_layout_risks(blocks, profile),
     }
+    if preserved:
+        stats["preserved"] = True
+        stats["diagnostics"] = []
     stats["adjustments"] = build_adjustment_summary(base_profile or profile, profile, stats, compact_level)
     return stats
 
