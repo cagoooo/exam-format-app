@@ -30,6 +30,19 @@ class PreservedLayoutTest(unittest.TestCase):
             self.assertEqual(len(result.tables), 0)
             self.assertEqual(result.sections[0].page_width.twips, profile.width)
 
+    def test_surplus_blank_lines_before_closing_note_are_trimmed(self):
+        document = Document()
+        for text in ["1. 應用題"] + [""] * 16 + ["寫完請檢查！"]:
+            document.add_paragraph(text)
+        self.assertEqual(app.trim_closing_blank_lines(document), 16 - app.CLOSING_BLANK_LINES)
+        self.assertEqual(len(document.paragraphs), app.CLOSING_BLANK_LINES + 2)
+
+    def test_blank_lines_before_a_question_are_kept(self):
+        document = Document()
+        for text in ["1. 計算"] + [""] * 16 + ["2. 請說明理由"]:
+            document.add_paragraph(text)
+        self.assertEqual(app.trim_closing_blank_lines(document), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
