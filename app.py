@@ -1341,6 +1341,38 @@ def has_own_title(document: Document) -> bool:
     return bool(re.search(r"(國民小學|國小|國中|中學)", head) and re.search(r"(評量|考|測驗|試卷)", head))
 
 
+# 卷末常用一長串空行把「寫完請檢查」推到頁底；老師電腦的 Word 只要比伺服器多排幾行，這句就單獨掉到多出來的一頁。
+CLOSING_NOTE_PATTERN = r"(寫完|檢查|作答結束|試題結束|試題完)"
+CLOSING_BLANK_LINES = 6
+
+
+def trim_closing_blank_lines(document: Document) -> int:
+    """只收掉結尾提醒語正上方多餘的空行；題目後的作答空間至少保留 CLOSING_BLANK_LINES 行。"""
+    body = document.element.body
+    children = [child for child in body if child.tag != qn("w:sectPr")]
+
+    def text_of(element) -> str:
+        return "".join(node.text or "" for node in element.iter(qn("w:t"))).strip()
+
+    last = next((i for i in range(len(children) - 1, -1, -1) if text_of(children[i])), None)
+    if last is None:
+        return 0
+    note = text_of(children[last])
+    if len(note) > 20 or not re.search(CLOSING_NOTE_PATTERN, note):
+        return 0
+    blanks = []  # 由靠近提醒語的那一行往上收集
+    for element in reversed(children[:last]):
+        if element.tag != qn("w:p") or text_of(element) or element.xpath(
+            ".//w:drawing | .//w:object | .//w:pict | .//w:br[@w:type] | ./w:pPr/w:sectPr"
+        ):
+            break
+        blanks.append(element)
+    surplus = blanks[: max(0, len(blanks) - CLOSING_BLANK_LINES)]
+    for element in surplus:
+        body.remove(element)
+    return len(surplus)
+
+
 def build_preserved_docx(source: Path, output: Path, profile: ExamProfile, form: dict) -> None:
     """沿用原檔內容與排版，只套用紙張大小、邊界、欄距與中文字型。"""
     document = Document(str(source))
@@ -1358,6 +1390,7 @@ def build_preserved_docx(source: Path, output: Path, profile: ExamProfile, form:
                 cols.set(qn("w:space"), str(profile.column_space))
     for fonts in document.element.body.xpath(".//w:rFonts[@w:eastAsia]"):
         fonts.set(qn("w:eastAsia"), profile.font)
+    trim_closing_blank_lines(document)
     if not has_own_title(document):
         body = document.element.body
         before = len(body)
