@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import sys
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -24,10 +26,23 @@ WANTED = ("TW-Kai-98_1.ttf", "TW-Kai-Ext-B-98_1.ttf")
 TARGET = Path("/usr/share/fonts/truetype/tw-kai")
 
 
-def main() -> int:
+def download(attempts: int = 4) -> bytes:
+    """官方網站偶爾下載到一半就斷線，重試幾次，不讓整次部署失敗。"""
     req = urllib.request.Request(URL, headers={"User-Agent": "exam-format-app-build"})
-    with urllib.request.urlopen(req, timeout=300) as res:
-        data = res.read()
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=300) as res:
+                return res.read()
+        except (OSError, http.client.HTTPException) as exc:
+            if attempt == attempts:
+                raise
+            print(f"第 {attempt} 次下載失敗（{type(exc).__name__}），{attempt * 10} 秒後重試", file=sys.stderr)
+            time.sleep(attempt * 10)
+    raise AssertionError("unreachable")
+
+
+def main() -> int:
+    data = download()
     digest = hashlib.sha256(data).hexdigest()
     if digest != SHA256:
         print(f"全字庫正楷體檢查碼不符：{digest}（預期 {SHA256}）。官方檔案若已更新，請重新核對後更新 SHA256。", file=sys.stderr)
