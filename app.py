@@ -867,11 +867,20 @@ def add_image_part(document: Document, image: dict) -> str:
 
 
 R_NS_PREFIX = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+# 指向原文件其他部分（分節頁首、腳註、章節附註、註解）的標記：新文件沒有對應內容，留著會整份打不開。
+DANGLING_XPATH = (
+    ".//w:sectPr | .//w:footnoteReference | .//w:endnoteReference"
+    " | .//w:commentReference | .//w:commentRangeStart | .//w:commentRangeEnd"
+)
 
 
 def relink_xml(document: Document, xml, images: dict[str, dict], links: dict[str, str] | None = None) -> None:
     """把原文件的圖片、超連結關係接到新文件；接不到的關係（如 MathType 的 OLE 本體）拿掉，避免 Word 開檔說檔案損毀。"""
-    valid: set[str] = set()
+    for node in xml.xpath(DANGLING_XPATH):
+        node.getparent().remove(node)
+    # 記「哪個節點的哪個屬性已接好」，不能只比對編號：原檔的舊編號可能剛好等於新圖片的編號，
+    # 沒接到的 OLE 本體就會指到圖片，Word 回報檔案損毀（同一行有多個公式物件時最容易發生）。
+    linked: set[tuple] = set()
     image_map: dict[str, str] = {}
     for node in xml.xpath(IMAGE_REL_XPATH):
         for attr in IMAGE_REL_ATTRS:
@@ -881,7 +890,7 @@ def relink_xml(document: Document, xml, images: dict[str, dict], links: dict[str
             if old_rel_id not in image_map:
                 image_map[old_rel_id] = add_image_part(document, images[old_rel_id])
             node.set(attr, image_map[old_rel_id])
-            valid.add(image_map[old_rel_id])
+            linked.add((node, attr))
     link_map: dict[str, str] = {}
     for node in xml.xpath(".//w:hyperlink"):
         old_rel_id = node.get(qn("r:id"))
@@ -889,14 +898,14 @@ def relink_xml(document: Document, xml, images: dict[str, dict], links: dict[str
             if old_rel_id not in link_map:
                 link_map[old_rel_id] = document.part.relate_to(links[old_rel_id], RT.HYPERLINK, is_external=True)
             node.set(qn("r:id"), link_map[old_rel_id])
-            valid.add(link_map[old_rel_id])
+            linked.add((node, qn("r:id")))
     for node in list(xml.iter()):
         if not isinstance(node.tag, str):
             continue
         for attr in [key for key in node.attrib if key.startswith(R_NS_PREFIX)]:
-            if node.get(attr) in valid:
+            if (node, attr) in linked:
                 continue
-            if node.tag.endswith("}OLEObject"):
+            if node.tag.endswith(("}OLEObject", "}control")):
                 # MathType 等 OLE 物件只保留顯示用的圖片，拿掉無法帶過來的可編輯本體。
                 parent = node.getparent()
                 if parent is not None:
