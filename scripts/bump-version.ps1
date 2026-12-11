@@ -21,6 +21,17 @@ if (Test-Path -LiteralPath $versionPath) {
 
 $version = "$today-$sequence"
 
+# The static Pages document carries the application version used by the update check.
+$indexPath = Join-Path $root "index.html"
+$indexText = [System.IO.File]::ReadAllText($indexPath, [System.Text.Encoding]::UTF8)
+$appPattern = 'data-app-version="[^"]+"'
+$tagPattern = '<p class="version-tag">v[^<]+</p>'
+if ([regex]::Matches($indexText, $appPattern).Count -ne 1 -or [regex]::Matches($indexText, $tagPattern).Count -ne 1) {
+  throw "index.html application version markers missing or ambiguous"
+}
+$indexText = [regex]::Replace($indexText, $appPattern, "data-app-version=`"$version`"")
+$indexText = [regex]::Replace($indexText, $tagPattern, "<p class=`"version-tag`">v$version</p>")
+
 function ConvertTo-JsonString([string]$Text) {
   $sb = New-Object System.Text.StringBuilder
   foreach ($ch in $Text.ToCharArray()) {
@@ -55,5 +66,6 @@ if (-not [regex]::IsMatch($swText, $pattern)) {
 }
 $swText = [regex]::Replace($swText, $pattern, "const BUILD_VERSION = '$version';")
 [System.IO.File]::WriteAllText($swPath, $swText, $utf8NoBom)
+[System.IO.File]::WriteAllText($indexPath, $indexText, $utf8NoBom)
 
 Write-Host "版本已更新：$version（$Notes）"
