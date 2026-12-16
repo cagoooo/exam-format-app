@@ -30,6 +30,7 @@ from docx import Document
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 from docx.enum.section import WD_ORIENT
+from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
@@ -1053,6 +1054,36 @@ def set_section(profile: ExamProfile, document: Document) -> None:
         del cols_el.attrib[qn("w:sep")]
 
 
+def apply_table_grid(table: Table) -> None:
+    """套用文件的 Table Grid 樣式；若文件未定義該樣式則改寫明確格線框。"""
+    has_table_grid = any(
+        style.name == "Table Grid" and style.type == WD_STYLE_TYPE.TABLE
+        for style in table.part.styles
+    )
+    if has_table_grid:
+        table.style = "Table Grid"
+        return
+
+    tbl_pr = table._tbl.tblPr
+    borders = tbl_pr.find(qn("w:tblBorders"))
+    if borders is None:
+        borders = OxmlElement("w:tblBorders")
+        # 依 OOXML CT_TblPr 順序放在 shd / tblLayout / tblCellMar / tblLook 之前。
+        after_tags = {qn("w:shd"), qn("w:tblLayout"), qn("w:tblCellMar"), qn("w:tblLook")}
+        insert_at = next((i for i, child in enumerate(tbl_pr) if child.tag in after_tags), None)
+        if insert_at is None:
+            tbl_pr.append(borders)
+        else:
+            tbl_pr.insert(insert_at, borders)
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        border = borders.find(qn(f"w:{edge}"))
+        if border is None:
+            border = OxmlElement(f"w:{edge}")
+            borders.append(border)
+        for attr, value in (("val", "single"), ("sz", "4"), ("space", "0"), ("color", "auto")):
+            border.set(qn(f"w:{attr}"), value)
+
+
 def add_exam_header(document: Document, profile: ExamProfile, form: dict) -> None:
     school = form.get("school") or SCHOOL_NAME
     semester = form.get("semester") or "一百一十五學年度上學期"
@@ -1094,7 +1125,7 @@ def add_exam_header(document: Document, profile: ExamProfile, form: dict) -> Non
     for row in table.rows:
         for cell in row.cells:
             cell.width = Twips(cell_width)
-    table.style = "Table Grid"
+    apply_table_grid(table)
     headers = ["科別", "命題教師", "班級", "座號", "姓名", "時間", "成績", "家長簽章"]
     values = [subject, teacher, f"{grade} {class_name}", "號", "", duration, "分", ""]
     for idx, text in enumerate(headers):
@@ -1157,7 +1188,7 @@ def add_body(document: Document, profile: ExamProfile, blocks: list[dict], compa
             rows = block["rows"]
             cols = max(len(row) for row in rows)
             table = document.add_table(rows=len(rows), cols=cols)
-            table.style = "Table Grid"
+            apply_table_grid(table)
             table.alignment = WD_TABLE_ALIGNMENT.CENTER
             for row_idx, row in enumerate(rows):
                 for col_idx in range(cols):
