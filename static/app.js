@@ -144,21 +144,38 @@ async function fetchWithTimeout(url, options = {}) {
   try {
     return await fetch(url, { ...options, signal: controller.signal });
   } catch (error) {
-    const wrapped = error.name === "AbortError"
-      ? new Error("線上轉換等待逾時。檔案可能太大或圖片太多，請稍後再試，或先壓縮圖片後重新上傳。")
-      : new Error("連不上轉換伺服器，請確認網路連線後再試一次。");
-    wrapped.kind = error.name === "AbortError" ? "timeout" : "network";
-    // 給開發者看的細節：瀏覽器原始錯誤、按下後幾毫秒失敗、畫面有沒有被切到背景、手機是否顯示有網路。
-    wrapped.raw = `${error.name || "Error"}: ${error.message || ""}`.slice(0, 200);
-    wrapped.elapsedMs = Date.now() - startedAt;
-    wrapped.pageState = document.visibilityState === "hidden"
+    const elapsedMs = Date.now() - startedAt;
+    const pageState = document.visibilityState === "hidden"
       ? "hidden"
       : (lastHiddenAt >= startedAt ? "went-hidden" : "visible");
-    wrapped.online = navigator.onLine;
+    const online = navigator.onLine;
+    const isTimeout = error.name === "AbortError";
+    const wrapped = isTimeout
+      ? new Error("線上轉換等待逾時。檔案可能太大或圖片太多，請稍後再試，或先壓縮圖片後重新上傳。")
+      : new Error(networkErrorMessage({ elapsedMs, pageState, online }));
+    wrapped.kind = isTimeout ? "timeout" : "network";
+    // 給開發者看的細節：瀏覽器原始錯誤、按下後幾毫秒失敗、畫面有沒有被切到背景、手機是否顯示有網路。
+    wrapped.raw = `${error.name || "Error"}: ${error.message || ""}`.slice(0, 200);
+    wrapped.elapsedMs = elapsedMs;
+    wrapped.pageState = pageState;
+    wrapped.online = online;
     throw wrapped;
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function networkErrorMessage({ elapsedMs, pageState, online }) {
+  if (online === false) {
+    return "目前裝置沒有網路連線，請確認 Wi-Fi 或行動網路後再試一次。";
+  }
+  if (pageState === "hidden" || pageState === "went-hidden") {
+    return "轉檔途中畫面切到背景或休眠，連線被中斷。請停留在這個頁面再按一次即可。";
+  }
+  if (typeof elapsedMs === "number" && elapsedMs < 3000 && online === true) {
+    return "送出檔案時連線被瀏覽器中斷，請重新選取一次檔案或稍候幾秒再試（若剛切換 Wi-Fi／行動網路，重整頁面通常就會恢復）。";
+  }
+  return "連不上轉換伺服器，請確認網路連線後再試一次。";
 }
 
 async function readJsonResponse(res) {
