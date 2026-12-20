@@ -292,8 +292,9 @@ function validateFile(file) {
 }
 
 // ---------- 暖機 ----------
-// 伺服器閒置一陣子後，第一次轉檔要多等 6～7 秒。打開網頁、選好檔案時先在背景叫醒它；
-// 伺服器自己會判斷「最近剛熱過」就立刻回應，不會重複做。失敗也不影響使用，不顯示任何訊息。
+// 伺服器閒置一陣子後，第一次轉檔要多等 6～7 秒。改成「選好有效 Word 檔」才在背景叫醒它，
+// 避免只逛網頁的訪客（例如 Threads 導流）或無效檔案白白觸發暖機；
+// 伺服器自己也會判斷「最近剛熱過」就立刻回應，不會重複做。失敗也不影響使用，不顯示任何訊息。
 const WARMUP_INTERVAL_MS = 5 * 60 * 1000;
 let lastWarmupAt = 0;
 
@@ -304,10 +305,7 @@ function warmUpServer() {
   fetch(apiUrl("/api/warmup"), { method: "POST", keepalive: false }).catch(() => {});
 }
 
-warmUpServer();
-
 function onFileSelected() {
-  warmUpServer();
   const file = fileInput.files[0];
   fileLabel.textContent = file ? file.name : "拖曳或選擇考卷 Word 檔";
   resetResult();
@@ -315,6 +313,7 @@ function onFileSelected() {
   if (problem) {
     setStatus(problem, "error");
   } else {
+    if (file) warmUpServer();
     setStatus(file ? "已選擇檔案，可以分析或直接轉換" : "尚未選擇檔案");
   }
 }
