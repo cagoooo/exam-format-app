@@ -64,21 +64,29 @@ function setStatus(message, mode = "idle") {
   statusBox.className = `status ${mode}`;
 }
 
+function validInlineFile(file) {
+  if (!file || typeof file.data !== "string" || !file.data || typeof file.name !== "string" || !file.name) return false;
+  try { return atob(file.data).length > 0; } catch { return false; }
+}
+
 function conversionStatus(json) {
-  const hasPdf = Boolean(json.files?.docx ? json.files.pdf : json.pdf);
-  const stats = `段落 ${json.stats.paragraphs}、表格 ${json.stats.tables}`;
-  const pageText = hasPdf && json.pdf_pages ? `，PDF ${json.pdf_pages} 頁` : "";
-  const compactText = json.compact_level ? `，已套用第 ${json.compact_level} 級壓縮` : "";
+  const inline = validInlineFile(json?.files?.docx);
+  const hasWord = inline || (typeof json?.download === "string" && json.download.trim().length > 0);
+  const hasPdf = inline ? validInlineFile(json.files.pdf) : (typeof json?.pdf === "string" && json.pdf.trim().length > 0);
+  const stats = json?.stats;
+  const hasStats = Number.isFinite(stats?.paragraphs) && Number.isFinite(stats?.tables);
+  if (!hasWord) return { message: "伺服器回應缺少可下載的 Word 檔，無法確認轉換結果。請重試。", mode: "error" };
+  const statsText = hasStats ? `（段落 ${stats.paragraphs}、表格 ${stats.tables}）` : "";
   if (!hasPdf) {
     return {
-      message: `已產出 Word 檔（${stats}），但無法產生 PDF，未能確認頁數。請先開啟 Word 檔檢查內容，確認可正常開啟後再列印。${formatExpiry(json.expires_in_seconds)}`,
+      message: `已產出 Word 檔${statsText}，但無法產生 PDF，未能確認頁數。請先開啟 Word 檔檢查內容，確認可正常開啟後再列印。${hasStats ? "" : "伺服器未提供完整統計資料。"}${formatExpiry(json.expires_in_seconds)}`,
       mode: "warn",
     };
   }
-  return {
-    message: `轉換完成：${stats}${pageText}${compactText}。${formatExpiry(json.expires_in_seconds)}`,
-    mode: "ok",
-  };
+  const pageText = json.pdf_pages ? `，PDF ${json.pdf_pages} 頁` : "";
+  const compactText = json.compact_level ? `，已套用第 ${json.compact_level} 級壓縮` : "";
+  if (!hasStats) return { message: `已收到 Word 與 PDF，但伺服器未提供完整統計資料，請檢查檔案內容。${formatExpiry(json.expires_in_seconds)}`, mode: "warn" };
+  return { message: `轉換完成：段落 ${stats.paragraphs}、表格 ${stats.tables}${pageText}${compactText}。${formatExpiry(json.expires_in_seconds)}`, mode: "ok" };
 }
 
 function setBusy(isBusy) {
@@ -420,9 +428,9 @@ form.addEventListener("submit", async (event) => {
   }
   stop();
   setBusy(false);
-  if (!res.ok) {
-    setStatus(`${json.error || "轉換失敗。"}${HELP_HINT}`, "error");
-    showDetails(json.details);
+  if (!res.ok || !json || json.ok === false || json.error) {
+    setStatus(`${json?.error || "轉換失敗。"}${HELP_HINT}`, "error");
+    showDetails(json?.details);
     reportFailure("convert", { res, json });
     return;
   }
@@ -430,11 +438,15 @@ form.addEventListener("submit", async (event) => {
   const targetPages = Number(form.target_pages.value || 0);
   const { message, mode } = conversionStatus(json);
   setStatus(message, mode);
+  if (mode === "error") {
+    reportFailure("convert", { res, json: { error: message } });
+    return;
+  }
 
-  if (json.files?.docx) {
+  if (validInlineFile(json.files?.docx)) {
     // 新版：檔案已隨回應送到瀏覽器，直接在本機下載，不會因為伺服器換機器而找不到檔案。
     setBlobLink(downloadLink, json.files.docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
-    if (json.files.pdf) setBlobLink(pdfLink, json.files.pdf, "application/pdf");
+    if (validInlineFile(json.files.pdf)) setBlobLink(pdfLink, json.files.pdf, "application/pdf");
     showPageGallery(json.files.pages || []);
   } else {
     downloadLink.href = assetUrl(json.download);
