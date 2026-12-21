@@ -1992,7 +1992,9 @@ def client_error():
     # 每一筆都寫進紀錄（不含檔名與 IP），被「10 分鐘只通知一次」略過的也查得到細節。
     log_usage(
         "client_error", kind=kind, action=data.get("action") if data.get("action") in CLIENT_ACTIONS else "other",
-        raw=raw or None, elapsed_ms=elapsed_ms, page_state=data.get("page_state") if page_state else None,
+        detail=message, raw=raw or None, status=clean_text(data.get("status"), 10) or None,
+        source=clean_text(data.get("source"), 160) or None, client_version=clean_text(data.get("version"), 20) or None,
+        elapsed_ms=elapsed_ms, page_state=data.get("page_state") if page_state else None,
         online=online, browser=ua_text, delayed=bool(data.get("delayed")) or None,
         notified=not (throttled or duplicate),
     )

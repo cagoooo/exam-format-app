@@ -189,16 +189,42 @@ function networkErrorMessage({ elapsedMs, pageState, online }) {
 async function readJsonResponse(res) {
   try {
     return await res.json();
-  } catch {
-    if (res.status === 413) return { error: "檔案超過 25MB 上限，請先壓縮圖片或分成兩份後再上傳。" };
-    return { error: "伺服器回應格式不正確，請稍後再試。" };
+  } catch (error) {
+    // 留下解析失敗的原因（例如回應被截斷），回報時一起送給開發者。
+    const parseError = `${error.name || "Error"}: ${error.message || ""}`.slice(0, 120);
+    if (res.status === 413) return { error: "檔案超過 25MB 上限，請先壓縮圖片或分成兩份後再上傳。", _parseError: parseError };
+    return { error: "伺服器回應格式不正確，請稍後再試。", _parseError: parseError };
   }
 }
 
 const HELP_HINT = "若一直失敗，可按右下角「💬 回報問題」告訴我們。";
 
+// 描述伺服器回應長什麼樣子（狀態、大小、有哪些欄位、Word 資料多長），不含檔名與考卷內容。
+function describeResponse(res, json) {
+  const parts = [`HTTP ${res?.status ?? "?"}`];
+  const type = res?.headers?.get?.("Content-Type");
+  const length = res?.headers?.get?.("Content-Length");
+  if (type) parts.push(`type=${type.split(";")[0]}`);
+  if (length) parts.push(`len=${length}`);
+  if (!json || typeof json !== "object") {
+    parts.push(`json=${json === null ? "null" : typeof json}`);
+  } else {
+    if (json._parseError) parts.push(`parse=${json._parseError}`);
+    const keys = Object.keys(json).filter((key) => key !== "_parseError");
+    parts.push(`keys=${keys.slice(0, 12).join(",") || "(none)"}`);
+    if (json.files && typeof json.files === "object") {
+      const docx = json.files.docx;
+      const size = (file) => (typeof file?.data === "string" ? file.data.length : typeof file?.data);
+      parts.push(`files=${Object.keys(json.files).join(",") || "(none)"}`);
+      parts.push(`docx=${docx ? size(docx) : "missing"}`);
+      if (json.files.pdf) parts.push(`pdf=${size(json.files.pdf)}`);
+    }
+  }
+  return parts.join(" ").slice(0, 200);
+}
+
 // 失敗時通知開發者：後端已自己通知的錯誤只記錄；連不上、逾時、閘道錯誤等後端看不到的，由網頁回報。
-function reportFailure(action, { error, res, json } = {}) {
+function reportFailure(action, { error, res, json, message } = {}) {
   const feedback = window.ExamFeedback;
   if (!feedback) return;
   const file = fileInput.files[0]?.name || "";
@@ -208,7 +234,10 @@ function reportFailure(action, { error, res, json } = {}) {
       raw: error.raw, elapsedMs: error.elapsedMs, pageState: error.pageState, online: error.online,
     });
   } else if (res && !json?.code) {
-    feedback.reportError({ kind: "server", action, message: json?.error || "伺服器回應異常", status: res.status, file });
+    feedback.reportError({
+      kind: "server", action, message: message || json?.error || "伺服器回應異常", status: res.status, file,
+      raw: describeResponse(res, json),
+    });
   } else {
     feedback.recordError(`${json?.error || ""} ${(json?.details || []).join(" ")}`.trim());
   }
@@ -439,7 +468,7 @@ form.addEventListener("submit", async (event) => {
   const { message, mode } = conversionStatus(json);
   setStatus(message, mode);
   if (mode === "error") {
-    reportFailure("convert", { res, json: { error: message } });
+    reportFailure("convert", { res, json, message });
     return;
   }
 
