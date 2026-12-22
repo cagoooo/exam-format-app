@@ -115,7 +115,7 @@ function currentFormData() {
   return data;
 }
 
-const FILE_UNREADABLE_MESSAGE = "讀不到剛剛選的檔案，所以還沒有上傳。請再選一次檔案；若仍失敗，請先把 Word 檔下載到這台手機或電腦，再從「下載」資料夾選取。";
+const FILE_UNREADABLE_MESSAGE = "讀不到剛剛選的檔案，所以還沒有上傳。請再選一次檔案（選好之後又在 Word 存過檔，也要重新選）；若仍失敗，請先把 Word 檔下載到這台手機或電腦，再從「下載」資料夾選取。";
 
 // 手機從雲端硬碟、LINE 等處選的檔案，之後可能讀不到（權限失效或內容被改過），直接上傳會瞬間失敗，
 // 看起來像連不上伺服器。所以上傳前先把整份讀進記憶體，讀不到就明講要重新選檔。
@@ -195,6 +195,25 @@ async function readJsonResponse(res) {
     if (res.status === 413) return { error: "檔案超過 25MB 上限，請先壓縮圖片或分成兩份後再上傳。", _parseError: parseError };
     return { error: "伺服器回應格式不正確，請稍後再試。", _parseError: parseError };
   }
+}
+
+// 伺服器已經做完、結果卻在傳回來的路上斷掉（回應不完整）時，自動再送一次，老師不用自己重按。
+async function sendAndRead(path, body, onRetry = () => {}) {
+  const send = async () => {
+    const res = await fetchWithTimeout(apiUrl(path), { method: "POST", body });
+    return { res, json: await readJsonResponse(res) };
+  };
+  const first = await send();
+  if (!first.res.ok || !first.json?._parseError) return first;
+  onRetry();
+  const second = await send();
+  if (second.res.ok && !second.json?._parseError) {
+    window.ExamFeedback?.reportRecovered?.({
+      action: path.split("/").pop(), message: "回應不完整，自動重試後成功",
+      status: first.res.status, raw: describeResponse(first.res, first.json),
+    });
+  }
+  return second;
 }
 
 const HELP_HINT = "若一直失敗，可按右下角「💬 回報問題」告訴我們。";
@@ -399,12 +418,14 @@ analyzeBtn.addEventListener("click", async () => {
   report.innerHTML = "";
   report.hidden = true;
   setBusy(true);
-  const stop = startProgress("正在分析原始檔內容…", "通常 1～5 秒");
+  let stop = startProgress("正在分析原始檔內容…", "通常 1～5 秒");
   let res, json;
   try {
     const body = await readUploadData();
-    res = await fetchWithTimeout(apiUrl("/api/analyze"), { method: "POST", body });
-    json = await readJsonResponse(res);
+    ({ res, json } = await sendAndRead("/api/analyze", body, () => {
+      stop();
+      stop = startProgress("剛剛結果沒有傳完整，正在重新分析…", "通常 1～5 秒");
+    }));
   } catch (error) {
     stop();
     setBusy(false);
@@ -441,12 +462,14 @@ form.addEventListener("submit", async (event) => {
   saveFields();
   resetResult({ keepPreview: true });
   setBusy(true);
-  const stop = startProgress("正在套用固定格式並產生 Word 與 PDF…", "通常 5～30 秒，請勿關閉頁面");
+  let stop = startProgress("正在套用固定格式並產生 Word 與 PDF…", "通常 5～30 秒，請勿關閉頁面");
   let res, json;
   try {
     const body = await readUploadData();
-    res = await fetchWithTimeout(apiUrl("/api/convert"), { method: "POST", body });
-    json = await readJsonResponse(res);
+    ({ res, json } = await sendAndRead("/api/convert", body, () => {
+      stop();
+      stop = startProgress("剛剛結果沒有傳完整，正在重新轉換…", "通常 5～30 秒，請勿關閉頁面");
+    }));
   } catch (error) {
     stop();
     setBusy(false);

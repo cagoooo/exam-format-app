@@ -7,6 +7,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,6 +28,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
 from docx import Document
+from lxml import html as lxml_html
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 from docx.enum.section import WD_ORIENT
@@ -416,6 +418,7 @@ def track_active(kind: str, delta: int) -> int:
 def reset_lo_timer() -> None:
     _LO_TIMER.seconds = 0.0
     _LO_TIMER.runs = 0
+    _LO_TIMER.source_kind = None
 
 
 def log_usage(event: str, **fields) -> None:
@@ -440,14 +443,14 @@ for _slot in reversed(range(LO_PROFILE_SLOTS)):
 _LAST_LO_RUN = {"at": 0.0}
 
 
-def convert_with_libreoffice(path: Path, target_ext: str) -> Path:
+def convert_with_libreoffice(path: Path, target_ext: str, html_source: bool = False) -> Path:
     lo_started = time.time()
     try:
         slot = _LO_PROFILE_POOL.get(timeout=150)
     except queue.Empty:
         slot = None
     try:
-        return _convert_with_libreoffice(path, target_ext, slot)
+        return _convert_with_libreoffice(path, target_ext, slot, html_source)
     finally:
         if slot is not None:
             _LO_PROFILE_POOL.put(slot)
@@ -456,7 +459,7 @@ def convert_with_libreoffice(path: Path, target_ext: str) -> Path:
         _LO_TIMER.runs = getattr(_LO_TIMER, "runs", 0) + 1
 
 
-def _convert_with_libreoffice(path: Path, target_ext: str, slot: int | None = None) -> Path:
+def _convert_with_libreoffice(path: Path, target_ext: str, slot: int | None = None, html_source: bool = False) -> Path:
     soffice = find_soffice()
     if not soffice:
         raise RuntimeError("線上轉檔需要 LibreOffice；目前執行環境找不到 soffice/libreoffice。")
@@ -466,6 +469,9 @@ def _convert_with_libreoffice(path: Path, target_ext: str, slot: int | None = No
     # 同時轉檔的每一件各用一份 LibreOffice 設定檔夾，避免多位老師同時轉檔時互相卡住或沒產出檔案。
     profile_name = f"slot{slot}" if slot is not None else f"thread{threading.get_ident()}"
     profile_dir = Path(tempfile.gettempdir()) / f"exam-format-lo-profile-{profile_name}"
+    # 網頁格式預設會用「Writer/Web」開啟，那個模式不能存成 docx（no export filter），要指定用一般 Writer 開。
+    in_filter = ["--infilter=HTML (StarWriter)"] if html_source else []
+    out_format = "docx:MS Word 2007 XML" if html_source and target_ext == ".docx" else target_ext.lstrip(".")
     try:
         subprocess.run(
             [
@@ -474,8 +480,9 @@ def _convert_with_libreoffice(path: Path, target_ext: str, slot: int | None = No
                 "--headless",
                 "--nologo",
                 "--nofirststartwizard",
+                *in_filter,
                 "--convert-to",
-                target_ext.lstrip("."),
+                out_format,
                 "--outdir",
                 str(out_dir),
                 str(path),
@@ -500,6 +507,8 @@ def _convert_with_libreoffice(path: Path, target_ext: str, slot: int | None = No
 
 
 def convert_doc_to_docx(path: Path) -> Path:
+    if sys.platform != "win32":
+        return convert_with_libreoffice(path, ".docx")
     out = path.with_suffix(".docx")
     try:
         import win32com.client  # type: ignore
@@ -586,7 +595,115 @@ def looks_like_word_family(path: Path) -> bool:
     return lowered.startswith((b"<html", b"<!doctype html", b"<?xml", b"mime-version"))  # Word 另存的網頁格式 .doc
 
 
+class UnsupportedSourceError(RuntimeError):
+    """檔案內容不是考卷 Word 檔；訊息直接給老師看，要寫清楚怎麼處理。"""
+
+
+HTML_START = re.compile(r"<(?:!doctype\s+html|html|head|body|meta|title|style|table|div|p|span|center|font)\b", re.IGNORECASE)
+WRONG_TYPE_MESSAGE = "這個檔案的內容其實是 {kind}，只是副檔名寫成 Word。請用原本的程式開啟，另存成 Word 的 .docx 後再上傳。"
+
+
+def decode_html(data: bytes) -> str:
+    for bom, encoding in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if data.startswith(bom):
+            return data.decode(encoding, errors="replace")
+    declared = re.search(rb"charset\s*=\s*[\"']?\s*([A-Za-z0-9_-]+)", data[:4096], re.IGNORECASE)
+    encodings = [declared.group(1).decode("ascii").lower()] if declared else []
+    # 網頁常寫 big5，實際上多半是微軟的 cp950（多了一些符號）。
+    encodings = ["cp950" if name in ("big5", "x-x-big5") else name for name in encodings] + ["utf-8", "cp950"]
+    for encoding in encodings:
+        try:
+            return data.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def detect_source_kind(path: Path) -> str:
+    """看檔案內容（不看副檔名）判斷真正的格式。"""
+    with path.open("rb") as handle:
+        head = handle.read(4096)
+    if head.lstrip().startswith(b"%PDF"):
+        return "pdf"
+    if head.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n", b"GIF8")):
+        return "image"
+    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        data = path.read_bytes()
+        has = lambda name: name.encode("utf-16-le") in data  # noqa: E731  OLE 內部的資料流名稱是 UTF-16
+        if has("WordDocument"):
+            return "doc"
+        if has("EncryptedPackage"):
+            return "encrypted"
+        if has("PowerPoint Document"):
+            return "powerpoint"
+        return "excel" if has("Workbook") else "ole"
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+        if any(name.startswith("word/") for name in names):
+            return "docx"
+        if any(name.startswith("xl/") for name in names):
+            return "excel"
+        return "powerpoint" if any(name.startswith("ppt/") for name in names) else "zip"
+    if head.startswith(b"{\\rtf"):
+        return "rtf"
+    start = decode_html(head).lstrip("\ufeff \r\n\t")
+    start = re.sub(r"^<\?xml[^>]*\?>\s*", "", start)
+    start = re.sub(r"^(?:<!--.*?-->\s*)+", "", start, flags=re.DOTALL)
+    return "html" if HTML_START.match(start) else "other"
+
+
+def reject_wrong_type(kind: str) -> None:
+    if kind == "encrypted":
+        raise UnsupportedSourceError("這個檔案設有密碼保護，系統打不開。請在 Word 取消密碼、重新存檔後再上傳。")
+    label = {"pdf": "PDF", "image": "圖片", "excel": "Excel 試算表", "powerpoint": "PowerPoint 簡報"}.get(kind)
+    if label:
+        raise UnsupportedSourceError(WRONG_TYPE_MESSAGE.format(kind=label))
+
+
+_HTML_DROP_TAGS = ("script", "link", "iframe", "frame", "object", "embed", "base", "video", "audio", "source")
+
+
+def write_safe_html(path: Path) -> Path:
+    """另存一份 UTF-8 網頁給 LibreOffice，並拿掉所有外部連結資源，避免伺服器替檔案去讀外部網址或本機檔案。"""
+    text = re.sub(r"^\s*<\?xml[^>]*\?>", "", decode_html(path.read_bytes()).lstrip("\ufeff"))
+    tree = lxml_html.document_fromstring(text)
+    for node in list(tree.iter()):
+        if not isinstance(node.tag, str):
+            if node.getparent() is not None:
+                node.drop_tree()  # 註解（含 Word 專用設定）
+            continue
+        tag = node.tag.lower()
+        if tag in _HTML_DROP_TAGS or (tag == "meta" and (node.get("http-equiv") or node.get("charset"))):
+            if node.getparent() is not None:
+                node.drop_tree()
+            continue
+        if tag == "style" and re.search(r"url\s*\(|@import|\\\\", node.text or "", re.IGNORECASE):
+            node.text = ""
+        for name, value in list(node.attrib.items()):
+            lowered = value.strip().lower()
+            if name.lower() in ("src", "background", "data", "srcset", "dynsrc", "lowsrc") and not lowered.startswith("data:image/"):
+                del node.attrib[name]
+            elif name.lower() == "style" and re.search(r"url\s*\(|\\\\", lowered):
+                del node.attrib[name]
+        if tag == "img" and not node.get("src") and node.getparent() is not None:
+            node.drop_tree()
+    body = lxml_html.tostring(tree, encoding="unicode")
+    out = path.with_name(f"{path.stem}-web.html")
+    out.write_text('<meta http-equiv="Content-Type" content="text/html; charset=utf-8">' + body, encoding="utf-8")
+    return out
+
+
 def prepare_source(path: Path) -> Path:
+    kind = detect_source_kind(path)
+    _LO_TIMER.source_kind = kind
+    reject_wrong_type(kind)
+    if kind == "html":
+        return convert_with_libreoffice(write_safe_html(path), ".docx", html_source=True)
+    return _prepare_word_source(path)
+
+
+def _prepare_word_source(path: Path) -> Path:
     """回傳可讀取的 .docx：.doc 先轉檔；副檔名是 .docx 但內容其實是舊版 .doc／RTF 時，也交給 LibreOffice 轉成真正的 .docx。"""
     if path.suffix.lower() == ".doc":
         return convert_doc_to_docx(path)
@@ -1676,7 +1793,7 @@ def analyze():
         profile_key = request.form.get("profile", "b4-horizontal")
         profile = PROFILES.get(profile_key, PROFILES["b4-horizontal"])
         diagnostics = analyze_layout_risks(blocks, profile)
-        log_usage("analyze", ok=True, blocks=len(blocks), elapsed=round(time.time() - started, 2),
+        log_usage("analyze", ok=True, source_kind=_LO_TIMER.source_kind, blocks=len(blocks), elapsed=round(time.time() - started, 2),
                   lo_seconds=round(_LO_TIMER.seconds, 2), **usage)
         return jsonify(
             {
@@ -1690,9 +1807,11 @@ def analyze():
             }
         )
     except Exception as exc:
-        log_usage("analyze", ok=False, code="ANALYZE_FAILED", elapsed=round(time.time() - started, 2), **usage)
+        log_usage("analyze", ok=False, code="ANALYZE_FAILED", source_kind=_LO_TIMER.source_kind, elapsed=round(time.time() - started, 2), **usage)
         notify_server_error("分析原始檔失敗", "ANALYZE_FAILED", exc, file=file)
-        return error_response("分析失敗，請確認 Word 檔沒有加密或損毀。", 400, "ANALYZE_FAILED", [str(exc)])
+        if isinstance(exc, UnsupportedSourceError):
+            return error_response(str(exc), 400, "ANALYZE_FAILED")
+        return error_response("分析失敗，請確認 Word 檔沒有加密或損毀。", 400, "ANALYZE_FAILED", [hide_paths(str(exc))])
     finally:
         track_active("analyze", -1)
         # 分析不需要留下任何檔案，回應後立即刪除。
@@ -1735,10 +1854,12 @@ def convert():
     except Exception as exc:
         remove_job(job_id)
         track_active("convert", -1)
-        log_usage("convert", ok=False, code="CONVERT_FAILED", elapsed=round(time.time() - started, 2),
+        log_usage("convert", ok=False, code="CONVERT_FAILED", source_kind=_LO_TIMER.source_kind, elapsed=round(time.time() - started, 2),
                   lo_seconds=round(_LO_TIMER.seconds, 2), lo_runs=_LO_TIMER.runs, **usage)
         notify_server_error("轉檔失敗", "CONVERT_FAILED", exc, file=file, elapsed=time.time() - started)
-        return error_response("轉換失敗。請確認檔案沒有加密、損毀，或嘗試先移除大型圖片後再上傳。", 400, "CONVERT_FAILED", [str(exc)])
+        if isinstance(exc, UnsupportedSourceError):
+            return error_response(str(exc), 400, "CONVERT_FAILED")
+        return error_response("轉換失敗。請確認檔案沒有加密、損毀，或嘗試先移除大型圖片後再上傳。", 400, "CONVERT_FAILED", [hide_paths(str(exc))])
     finally:
         # 原始上傳檔用完就刪，不在伺服器留存考卷。
         shutil.rmtree(upload_dir, ignore_errors=True)
@@ -1779,7 +1900,7 @@ def convert():
     stats = result["stats"]
     page_fit = result["page_fit"] or {}
     log_usage(
-        "convert", ok=True, fits=page_fit.get("fits"), levels_tried=page_fit.get("levels_tried"), elapsed=round(time.time() - started, 2),
+        "convert", ok=True, source_kind=_LO_TIMER.source_kind, fits=page_fit.get("fits"), levels_tried=page_fit.get("levels_tried"), elapsed=round(time.time() - started, 2),
         lo_seconds=round(_LO_TIMER.seconds, 2), lo_runs=_LO_TIMER.runs,
         pdf_pages=result["pdf_pages"], compact_level=result["compact_level"],
         out_kb=out_kb, pdf_kb=pdf_kb, inline=bool(inline), warnings=len(result["warnings"]),
@@ -1987,8 +2108,9 @@ def client_error():
     page_state = PAGE_STATES.get(data.get("page_state"))
     online = data.get("online") if isinstance(data.get("online"), bool) else None
     ua_text = short_user_agent(request.headers.get("User-Agent", ""))
+    recovered = data.get("recovered") is True
     throttled = rate_limited(f"client-error:{client_ip()}", 10, 600)
-    duplicate = not throttled and recently_alerted(f"client|{kind}|{message[:120]}")
+    duplicate = not throttled and not recovered and recently_alerted(f"client|{kind}|{message[:120]}")
     # 每一筆都寫進紀錄（不含檔名與 IP），被「10 分鐘只通知一次」略過的也查得到細節。
     log_usage(
         "client_error", kind=kind, action=data.get("action") if data.get("action") in CLIENT_ACTIONS else "other",
@@ -1996,9 +2118,9 @@ def client_error():
         source=clean_text(data.get("source"), 160) or None, client_version=clean_text(data.get("version"), 20) or None,
         elapsed_ms=elapsed_ms, page_state=data.get("page_state") if page_state else None,
         online=online, browser=ua_text, delayed=bool(data.get("delayed")) or None,
-        notified=not (throttled or duplicate),
+        recovered=recovered or None, notified=not (throttled or duplicate or recovered),
     )
-    if throttled or duplicate:
+    if throttled or duplicate or recovered:
         return jsonify({"ok": True, "skipped": True})
     action = CLIENT_ACTIONS.get(data.get("action"), "其他操作")
     lines = [

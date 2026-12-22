@@ -91,6 +91,14 @@
     postJson("/api/client-error", payload).catch(() => savePending(payload));
   }
 
+  // 自動重試後成功的狀況：老師沒受影響，只留紀錄給開發者看趨勢，不發通知。
+  function reportRecovered({ action, message, status, raw }) {
+    postJson("/api/client-error", {
+      kind: "server", action, message, status: String(status || ""), raw: String(raw || "").slice(0, 200),
+      version: VERSION, recovered: true,
+    }).catch(() => {});
+  }
+
   window.addEventListener("error", (event) => {
     // 只回報本網站自己的程式錯誤；瀏覽器外掛或跨網域腳本的錯誤略過。
     if (!event.filename || !event.filename.startsWith(window.location.origin)) return;
@@ -249,5 +257,5 @@
     }
   });
 
-  window.ExamFeedback = { reportError, recordError, open: openDialog };
+  window.ExamFeedback = { reportError, reportRecovered, recordError, open: openDialog };
 })();
