@@ -1,6 +1,7 @@
 """網頁格式 .doc、副檔名寫錯的檔案都要有正確結果。沒有 LibreOffice 時只略過實際轉檔。"""
 from __future__ import annotations
 
+import base64
 import io
 import os
 import sys
@@ -51,7 +52,8 @@ class SourceKindTest(unittest.TestCase):
             "doc": [OLE + "WordDocument".encode("utf-16-le")], "excel": [OLE + "Workbook".encode("utf-16-le"), zipped("xl/workbook.xml")],
             "encrypted": [OLE + "EncryptedPackage".encode("utf-16-le")],
             "docx": [zipped("word/document.xml")], "powerpoint": [zipped("ppt/presentation.xml")],
-            "other": [b"MIME-Version: 1.0\n", b'<?xml version="1.0"?><w:wordDocument/>', "純文字".encode()],
+            "mht": [b"MIME-Version: 1.0\n", b"From: x\r\nSubject: y\r\n z\r\nMIME-Version: 1.0\r\n"],
+            "other": [b'<?xml version="1.0"?><w:wordDocument/>', "純文字".encode()],
         }
         for expected, samples in cases.items():
             for data in samples:
@@ -75,6 +77,42 @@ class SourceKindTest(unittest.TestCase):
                 res = client.post(route, data={"file": (io.BytesIO(b"%PDF-1.7\n"), "exam.doc")}, headers={"Origin": exam.SITE_ORIGIN})
             self.assertEqual(res.status_code, 400)
             self.assertIn("其實是 PDF", res.get_json()["error"])
+
+    def mht(self, charset="utf-8", encoding="utf-8") -> bytes:
+        from PIL import Image
+
+        buffer = io.BytesIO()
+        Image.new("RGB", (60, 40), "red").save(buffer, "PNG")
+        html = page(charset).replace("<table", '<p><img width=60 height=40 src="exam.files/image001.png"></p><table')
+        encode = lambda data: base64.encodebytes(data).replace(b"\n", b"\r\n")  # noqa: E731
+        return (b'MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary="B"\r\n\r\n--B\r\nContent-Location: file:///C:/exam.htm\r\n'
+                b"Content-Transfer-Encoding: base64\r\nContent-Type: text/html; charset=\"" + charset.encode() + b'"\r\n\r\n' + encode(html.encode(encoding))
+                + b"\r\n--B\r\nContent-Location: file:///C:/exam.files/image001.png\r\nContent-Transfer-Encoding: base64\r\nContent-Type: image/png\r\n\r\n"
+                + encode(buffer.getvalue()) + b"\r\n--B--\r\n")
+
+    @unittest.skipUnless(exam.find_soffice(), "需要 LibreOffice")
+    def test_mht_converts_with_image(self):
+        for charset, encoding in (("utf-8", "utf-8"), ("big5", "cp950")):
+            with self.subTest(charset=charset):
+                blocks = exam.iter_docx_blocks(exam.prepare_source(self.make(self.mht(charset, encoding), f"{charset}.doc")))
+                text = "".join(block.get("text", "") for block in blocks)
+                self.assertIn("一、選擇題", text)
+                self.assertNotIn("MIME-Version", text)
+                self.assertEqual(sum(block["type"] == "table" for block in blocks), 1)
+                self.assertEqual(sum(len(block.get("images") or []) for block in blocks), 1)
+
+    def test_crash_is_retried_once_but_format_errors_are_not(self):
+        good = self.dir / "x.docx"
+        for effects, calls, ok in (([exam.LibreOfficeCrash("x"), good], 2, True), ([exam.LibreOfficeCrash("x")] * 2, 2, False),
+                                   ([RuntimeError("bad file")], 1, False)):
+            with self.subTest(calls=calls, ok=ok), mock.patch.object(exam, "_convert_with_libreoffice", side_effect=effects) as run, \
+                    mock.patch.object(exam.shutil, "rmtree"):
+                if ok:
+                    self.assertEqual(exam.convert_with_libreoffice(good, ".docx"), good)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        exam.convert_with_libreoffice(good, ".docx")
+                self.assertEqual(run.call_count, calls)
 
     @unittest.skipUnless(exam.find_soffice(), "需要 LibreOffice")
     def test_html_doc_converts(self):

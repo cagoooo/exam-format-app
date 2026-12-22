@@ -20,6 +20,7 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from email import message_from_bytes
 from io import BytesIO
 from pathlib import Path
 
@@ -443,6 +444,16 @@ for _slot in reversed(range(LO_PROFILE_SLOTS)):
 _LAST_LO_RUN = {"at": 0.0}
 
 
+class LibreOfficeCrash(RuntimeError):
+    """LibreOffice 自己當掉（不是檔案格式的問題），值得再試一次。"""
+
+
+def lo_profile_dir(slot: int | None) -> Path:
+    # 同時轉檔的每一件各用一份 LibreOffice 設定檔夾，避免多位老師同時轉檔時互相卡住或沒產出檔案。
+    name = f"slot{slot}" if slot is not None else f"thread{threading.get_ident()}"
+    return Path(tempfile.gettempdir()) / f"exam-format-lo-profile-{name}"
+
+
 def convert_with_libreoffice(path: Path, target_ext: str, html_source: bool = False) -> Path:
     lo_started = time.time()
     try:
@@ -450,7 +461,13 @@ def convert_with_libreoffice(path: Path, target_ext: str, html_source: bool = Fa
     except queue.Empty:
         slot = None
     try:
-        return _convert_with_libreoffice(path, target_ext, slot, html_source)
+        try:
+            return _convert_with_libreoffice(path, target_ext, slot, html_source)
+        except LibreOfficeCrash:
+            # 剛啟動時偶爾會當掉（同時轉檔、設定檔夾還沒建好），換乾淨的設定檔夾再跑一次通常就好。
+            print(json.dumps({"severity": "INFO", "message": "libreoffice crashed, retrying", "event": "lo_crash_retry"}), flush=True)
+            shutil.rmtree(lo_profile_dir(slot), ignore_errors=True)
+            return _convert_with_libreoffice(path, target_ext, slot, html_source)
     finally:
         if slot is not None:
             _LO_PROFILE_POOL.put(slot)
@@ -466,9 +483,7 @@ def _convert_with_libreoffice(path: Path, target_ext: str, slot: int | None = No
 
     out_dir = path.parent
     before = {p.name for p in out_dir.glob(f"*{target_ext}")}
-    # 同時轉檔的每一件各用一份 LibreOffice 設定檔夾，避免多位老師同時轉檔時互相卡住或沒產出檔案。
-    profile_name = f"slot{slot}" if slot is not None else f"thread{threading.get_ident()}"
-    profile_dir = Path(tempfile.gettempdir()) / f"exam-format-lo-profile-{profile_name}"
+    profile_dir = lo_profile_dir(slot)
     # 網頁格式預設會用「Writer/Web」開啟，那個模式不能存成 docx（no export filter），要指定用一般 Writer 開。
     in_filter = ["--infilter=HTML (StarWriter)"] if html_source else []
     out_format = "docx:MS Word 2007 XML" if html_source and target_ext == ".docx" else target_ext.lstrip(".")
@@ -496,7 +511,8 @@ def _convert_with_libreoffice(path: Path, target_ext: str, slot: int | None = No
         raise RuntimeError("轉檔逾時。檔案可能太大、內容過於複雜，請先移除大型圖片或分成較小份考卷後再試。") from exc
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="ignore") if exc.stderr else ""
-        raise RuntimeError(f"LibreOffice 轉檔失敗。請確認檔案沒有加密、損毀或仍被 Word 開啟。{stderr[:200]}") from exc
+        crashed = exc.returncode < 0 or "terminate called" in stderr
+        raise (LibreOfficeCrash if crashed else RuntimeError)(f"LibreOffice 轉檔失敗。請確認檔案沒有加密、損毀或仍被 Word 開啟。{stderr[:200]}") from exc
     expected = path.with_suffix(target_ext)
     if expected.exists():
         return expected
@@ -650,7 +666,12 @@ def detect_source_kind(path: Path) -> str:
     start = decode_html(head).lstrip("\ufeff \r\n\t")
     start = re.sub(r"^<\?xml[^>]*\?>\s*", "", start)
     start = re.sub(r"^(?:<!--.*?-->\s*)+", "", start, flags=re.DOTALL)
-    return "html" if HTML_START.match(start) else "other"
+    if HTML_START.match(start):
+        return "html"
+    # Word 的「單一檔案網頁」（.mht）：LibreOffice 會把整份原始碼當成內文，要自己拆。
+    if re.match(r"(?:[A-Za-z-]+:[^\n]*\n(?:[ \t][^\n]*\n)*)*?MIME-Version:", start, re.IGNORECASE):
+        return "mht"
+    return "other"
 
 
 def reject_wrong_type(kind: str) -> None:
@@ -664,9 +685,35 @@ def reject_wrong_type(kind: str) -> None:
 _HTML_DROP_TAGS = ("script", "link", "iframe", "frame", "object", "embed", "base", "video", "audio", "source")
 
 
-def write_safe_html(path: Path) -> Path:
+def read_mht(path: Path) -> tuple[str, dict[str, str]]:
+    """拆開單一檔案網頁，回傳網頁內容，以及「圖片名稱 → data 網址」對照。"""
+    message = message_from_bytes(path.read_bytes().lstrip())
+    page = None
+    images: dict[str, str] = {}
+    for part in message.walk():
+        data = part.get_payload(decode=True)
+        if not data:
+            continue
+        kind = part.get_content_type()
+        if kind == "text/html" and page is None:
+            charset = part.get_content_charset()
+            page = data.decode("cp950", errors="replace") if charset == "big5" else decode_html(data)
+        elif kind in ("image/png", "image/jpeg", "image/gif", "image/bmp"):
+            uri = f"data:{kind};base64,{base64.b64encode(data).decode('ascii')}"
+            location = urllib.parse.unquote(part.get("Content-Location", "")).replace("\\", "/").strip()
+            if location:
+                images[location.rsplit("/", 1)[-1].lower()] = uri
+            if part.get("Content-ID"):
+                images["cid:" + part["Content-ID"].strip(" <>").lower()] = uri
+    if page is None:
+        raise UnsupportedSourceError("這個檔案是網頁封存格式，但找不到內文。請用 Word 開啟，另存成 .docx 後再上傳。")
+    return page, images
+
+
+def write_safe_html(path: Path, mht: bool = False) -> Path:
     """另存一份 UTF-8 網頁給 LibreOffice，並拿掉所有外部連結資源，避免伺服器替檔案去讀外部網址或本機檔案。"""
-    text = re.sub(r"^\s*<\?xml[^>]*\?>", "", decode_html(path.read_bytes()).lstrip("\ufeff"))
+    source, images = read_mht(path) if mht else (decode_html(path.read_bytes()), {})
+    text = re.sub(r"^\s*<\?xml[^>]*\?>", "", source.lstrip("\ufeff"))
     tree = lxml_html.document_fromstring(text)
     for node in list(tree.iter()):
         if not isinstance(node.tag, str):
@@ -680,6 +727,11 @@ def write_safe_html(path: Path) -> Path:
             continue
         if tag == "style" and re.search(r"url\s*\(|@import|\\\\", node.text or "", re.IGNORECASE):
             node.text = ""
+        if tag == "img" and images:
+            src = urllib.parse.unquote(node.get("src") or "").replace("\\", "/").strip().lower()
+            embedded = images.get(src) or images.get(src.rsplit("/", 1)[-1])
+            if embedded:
+                node.set("src", embedded)
         for name, value in list(node.attrib.items()):
             lowered = value.strip().lower()
             if name.lower() in ("src", "background", "data", "srcset", "dynsrc", "lowsrc") and not lowered.startswith("data:image/"):
@@ -698,8 +750,8 @@ def prepare_source(path: Path) -> Path:
     kind = detect_source_kind(path)
     _LO_TIMER.source_kind = kind
     reject_wrong_type(kind)
-    if kind == "html":
-        return convert_with_libreoffice(write_safe_html(path), ".docx", html_source=True)
+    if kind in ("html", "mht"):
+        return convert_with_libreoffice(write_safe_html(path, mht=kind == "mht"), ".docx", html_source=True)
     return _prepare_word_source(path)
 
 
