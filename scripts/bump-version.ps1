@@ -31,8 +31,8 @@ if ([regex]::Matches($indexText, $appPattern).Count -ne 1 -or [regex]::Matches($
 }
 $indexText = [regex]::Replace($indexText, $appPattern, "data-app-version=`"$version`"")
 $indexText = [regex]::Replace($indexText, $tagPattern, "<p class=`"version-tag`">v$version</p>")
-# 兩支程式的 ?v= 也要一起換，否則瀏覽器可能繼續用舊的 app.js／feedback.js
-$indexText = [regex]::Replace($indexText, '(static/(?:app|feedback)\.js\?v=)[^"]+', ('${1}' + $version))
+# 靜態腳本與樣式表的 ?v= 也要一起換，否則瀏覽器可能繼續用舊的 app.js／feedback.js／styles.css
+$indexText = [regex]::Replace($indexText, '(static/(?:app\.js|feedback\.js|styles\.css)\?v=)[^"]+', ('${1}' + $version))
 
 function ConvertTo-JsonString([string]$Text) {
   $sb = New-Object System.Text.StringBuilder

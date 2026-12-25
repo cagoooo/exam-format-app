@@ -348,6 +348,15 @@ input[type="text"],
   line-height: 1.5;
 }
 
+.page-fix .page-fix-tip {
+  padding: 8px 10px;
+  border-left: 3px solid var(--warn);
+  background: #fff3df;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
 .page-fix button {
   justify-self: start;
 }

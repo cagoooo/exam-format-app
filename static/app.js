@@ -524,7 +524,15 @@ form.addEventListener("submit", async (event) => {
       : `PDF 共 ${json.pdf_pages} 頁${targetPages > 0 ? `，符合目標 ${targetPages} 頁` : ""}`;
     pageBadge.className = over ? "page-badge warn" : "page-badge ok";
     pageBadge.hidden = false;
-    if (over && minPages) showPageFix(minPages, json.page_fit.last_page_fill);
+    if (over && minPages) {
+      const profile = form.querySelector?.('input[name="profile"]:checked')?.value || "";
+      showPageFix(minPages, json.page_fit.last_page_fill, {
+        targetPages,
+        preserved: Boolean(json.stats?.preserved),
+        tables: Number(json.stats?.tables || 0),
+        profile,
+      });
+    }
   }
   if (json.report?.length || json.warnings?.length) {
     const items = [...(json.report || []), ...(json.warnings || []).map((item) => `提醒：${item}`)];
@@ -596,12 +604,47 @@ function showPageGallery(pages) {
   pageGallery.hidden = false;
 }
 
-function showPageFix(minPages, lastPageFill) {
+function pageOverflowHint({ targetPages, minPages, lastPageFill, preserved, tables, profile } = {}) {
+  const goal = Number(targetPages || 0);
+  const goalText = goal > 0 ? `${goal} 頁` : "目標頁數";
+  const barelyOver = goal > 0 && minPages === goal + 1 && typeof lastPageFill === "number" && lastPageFill <= 0.35;
+  const biggerOption = profile === "b4-vertical-single"
+    ? "改用 B4 雙欄"
+    : String(profile || "").startsWith("a4")
+      ? "改選 B4 版面"
+      : String(profile || "").startsWith("b4")
+        ? "改選 A3 版面"
+        : "";
+  if (preserved) {
+    if (barelyOver) {
+      return `💡 想維持 ${goalText}：最後一頁只多出一點點；因考卷含圖片或公式，系統保留原本字級與圖片大小，回 Word 稍微縮小圖片高度、拿掉多餘空行，或把行距調緊 1pt，就有機會收進 ${goalText}。`;
+    }
+    return `💡 想維持 ${goalText}：因考卷含圖片或公式，系統保留原本字級與圖片大小；可回 Word 縮減圖片高度、刪掉多餘空行、略調字級或行距${biggerOption ? `，也可以試試${biggerOption}` : ""}。`;
+  }
+  if (barelyOver) {
+    const extra = Number(tables || 0) > 0 ? "、縮短作答空白或表格列高" : "、縮短作答空白行";
+    return `💡 想維持 ${goalText}：最後一頁只多出一點點！回 Word 拿掉多餘空行${extra}，或微調 1～2 題，就有機會剛好收進 ${goalText}。`;
+  }
+  const extra = Number(tables || 0) > 0 ? "或縮減表格與作答空白高度" : "或縮短作答空白行";
+  return `💡 想維持 ${goalText}：系統已壓到最小字級，建議回 Word 精簡題量、拿掉多餘空行${extra}${biggerOption ? `，也可以試試${biggerOption}` : ""}。`;
+}
+
+function showPageFix(minPages, lastPageFill, options = {}) {
   if (!pageFix) return;
   pageFix.innerHTML = "";
   const note = document.createElement("p");
   const fillText = typeof lastPageFill === "number" ? `，最後一頁約用了 ${Math.round(lastPageFill * 10)} 成` : "";
   note.textContent = `這份考卷最少需要 ${minPages} 頁${fillText}。改成 ${minPages} 頁會用最少的壓縮，字比較大、比較好讀。`;
+  const tip = document.createElement("p");
+  tip.className = "page-fix-tip";
+  tip.textContent = pageOverflowHint({
+    targetPages: options.targetPages ?? Number(form?.target_pages?.value || 0),
+    minPages,
+    lastPageFill,
+    preserved: options.preserved,
+    tables: options.tables,
+    profile: options.profile,
+  });
   const button = document.createElement("button");
   button.type = "button";
   button.className = "secondary";
@@ -611,7 +654,7 @@ function showPageFix(minPages, lastPageFill) {
     form.target_pages.value = String(minPages);
     form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event("submit", { cancelable: true }));
   });
-  pageFix.append(note, button);
+  pageFix.append(note, tip, button);
   pageFix.hidden = false;
 }
 
