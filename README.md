@@ -63,10 +63,12 @@ webhook 網址只放在 GCP Secret Manager（`photopoet-ha364` 專案的 `EXAM_F
 
 ## 後端規格與使用統計
 
-Cloud Run 服務 `exam-format-api`（`photopoet-ha364`、`asia-east1`）設定為 **2 vCPU、2GiB 記憶體**、每台同時處理 4 件、最多 3 台（2026-12-01 由 1 vCPU／1GiB 調高，因為 2～3 位老師同時轉檔時單次曾慢到 58 秒）。後端沒有 CI，修改 `app.py` 後要手動部署：
+Cloud Run 服務 `exam-format-api`（`photopoet-ha364`、`asia-east1`）設定為 **2 vCPU、2GiB 記憶體**、每台同時處理 4 件、最多 3 台（2026-12-01 由 1 vCPU／1GiB 調高，因為 2～3 位老師同時轉檔時單次曾慢到 58 秒）。後端沒有 CI，先提交變更，再從專案根目錄執行以下指令，只會匯出 HEAD 清單內的檔案，新增後端資源時請同步更新清單，務必使用絕對路徑，避免子程序從其他目錄打包，若指令逾時，請先查雲端建置和正式流量再決定是否重試
 
 ```powershell
-gcloud run deploy exam-format-api --source . --region=asia-east1 --project=photopoet-ha364 --account=ipad@mail2.smes.tyc.edu.tw --cpu=2 --memory=2Gi
+$stage = python ./scripts/stage_backend.py
+if ($LASTEXITCODE -ne 0 -or !$stage -or ![IO.Path]::IsPathRooted($stage) -or !(Test-Path -LiteralPath "$stage/Dockerfile")) { throw "部署目錄檢查失敗" }
+& "$HOME/.claude/skills/firebase-stack-automation/scripts/gcloud-safe.ps1" -TimeoutSec 300 -- run deploy exam-format-api "--source=$stage" --region=asia-east1 --project=photopoet-ha364 --account=ipad@mail2.smes.tyc.edu.tw --cpu=2 --memory=2Gi
 ```
 
 每次分析／轉檔會寫一行 `usage analyze`／`usage convert` 的 JSON 紀錄（耗時、LibreOffice 耗時與次數、頁數、壓縮等級、檔案大小 KB、段落／表格／公式數、同時處理件數 `busy`、是否放進目標頁數 `fits`、試過的壓縮等級 `levels_tried`），暖機寫 `jsonPayload.event="warmup"`，**不含檔名、教師姓名與考卷內容**。查詢範例：
