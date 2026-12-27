@@ -951,3 +951,26 @@ button:disabled {
     line-height: 1.2;
   }
 }
+
+.exam-guide {
+  grid-column: 1 / -1;
+  min-width: 0;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  padding: clamp(16px, 2vw, 24px);
+  line-height: 1.75;
+}
+.exam-guide h2 { margin: 0; color: var(--accent-strong); font-size: 1.25rem; }
+.exam-guide p { margin: .5em 0; }
+.guide-questions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr));
+  align-items: start;
+  gap: 12px;
+  margin: 18px 0;
+}
+.guide-questions details { border: 1px solid var(--line); background: var(--panel); }
+.guide-questions summary { padding: 12px 16px; color: var(--accent-strong); font-weight: bold; cursor: pointer; }
+.guide-questions p { margin: 0; padding: 0 16px 14px; }
+.guide-links { display: flex; gap: 20px; flex-wrap: wrap; }
+.guide-links a { color: var(--accent); text-underline-offset: .22em; }

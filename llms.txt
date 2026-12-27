@@ -1,0 +1,24 @@
+# 考卷格式自動校正系統｜阿凱老師
+
+> 阿凱老師的考卷格式自動校正系統可將 Word 試卷套用 A3、B4 或 A4 版面，整理表頭、欄距與題號縮排，檢查 PDF 頁數，並提供 DOCX 和 PDF 下載
+
+- [使用考卷格式自動校正系統](https://cagoooo.github.io/exam-format-app/)
+- [排版常見問題](https://cagoooo.github.io/exam-format-app/#faq)
+- [工具介紹](https://cagoooo.github.io/Akai/tool/116/)
+- [試卷排版教學](https://cagoooo.github.io/Akai/blog/exam-format-116-auto-proofreading/)
+
+## Word 考卷怎麼排成 B4 雙欄？
+
+上傳 .doc 或 .docx，選「B4 橫式雙欄」或「B4 直式雙欄」，填好表頭與目標頁數，按「校正並輸出 Word」，再開啟 PDF 檢查分欄位置
+
+## 數學考卷有寬表格，該選哪一種版面？
+
+可以先試「B4 直式單欄」，讓表格有較寬的空間，印前逐頁核對公式、圖片與作答空間，尤其要留意跨頁的題組
+
+## 目標設兩頁，第三頁只多出幾行怎麼辦？
+
+先在原始 Word 刪除多餘空行，檢查表格列高和圖片大小，再重新轉換，若會擠壓作答空間，可採用系統建議的頁數
+
+## 可以上傳 PDF 或自動校對答案嗎？
+
+線上版只接受 Word 檔，PDF 是輸出格式，工具處理版面和頁數，題意、題號順序、配分和答案仍由命題老師確認

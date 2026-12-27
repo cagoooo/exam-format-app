@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-Hant" data-app-version="2026.12.25-1">
+<html lang="zh-Hant" data-app-version="2026.12.27-1">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -94,8 +94,8 @@
       });
     })();
   </script>
-  <title>考卷格式自動校正系統</title>
-  <meta name="description" content="固定版面、頁數檢查、Word 與 PDF 輸出的考卷格式標準化工具。">
+  <title>考卷格式自動校正系統｜Word 試卷排版、B4 雙欄與 PDF 頁數檢查｜阿凱老師</title>
+  <meta name="description" content="阿凱老師的考卷格式自動校正系統可將 Word 試卷套用 A3、B4 或 A4 版面，整理表頭、欄距與題號縮排，檢查 PDF 頁數，並提供 DOCX 和 PDF 下載">
   <meta name="theme-color" content="#246b54">
   <link rel="canonical" href="https://cagoooo.github.io/exam-format-app/">
   <link rel="icon" href="static/assets/favicon.ico" sizes="any">
@@ -106,18 +106,86 @@
   <meta property="og:locale" content="zh_TW">
   <meta property="og:site_name" content="桃園市龍潭區石門國民小學">
   <meta property="og:url" content="https://cagoooo.github.io/exam-format-app/">
-  <meta property="og:title" content="考卷格式自動校正系統">
-  <meta property="og:description" content="固定版面、頁數檢查、Word 與 PDF 輸出的考卷格式標準化工具。">
+  <meta property="og:title" content="考卷格式自動校正系統｜Word 試卷排版、B4 雙欄與 PDF 頁數檢查｜阿凱老師">
+  <meta property="og:description" content="阿凱老師的考卷格式自動校正系統可將 Word 試卷套用 A3、B4 或 A4 版面，整理表頭、欄距與題號縮排，檢查 PDF 頁數，並提供 DOCX 和 PDF 下載">
   <meta property="og:image" content="https://cagoooo.github.io/exam-format-app/static/assets/og-exam-format.png?v=20260706-og1">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="考卷格式自動校正系統">
-  <meta name="twitter:description" content="固定版面、頁數檢查、Word 與 PDF 輸出的考卷格式標準化工具。">
+  <meta name="twitter:title" content="考卷格式自動校正系統｜Word 試卷排版、B4 雙欄與 PDF 頁數檢查｜阿凱老師">
+  <meta name="twitter:description" content="阿凱老師的考卷格式自動校正系統可將 Word 試卷套用 A3、B4 或 A4 版面，整理表頭、欄距與題號縮排，檢查 PDF 頁數，並提供 DOCX 和 PDF 下載">
   <meta name="twitter:image" content="https://cagoooo.github.io/exam-format-app/static/assets/og-exam-format.png?v=20260706-og1">
-  <link rel="stylesheet" href="static/styles.css?v=2026.12.25-1">
+  <link rel="stylesheet" href="static/styles.css?v=2026.12.27-1">
   <script>
     window.EXAM_FORMAT_API_BASE = "https://exam-format-api-142975838924.asia-east1.run.app";
+  </script>
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebApplication",
+      "@id": "https://cagoooo.github.io/exam-format-app/#app",
+      "name": "考卷格式自動校正系統",
+      "url": "https://cagoooo.github.io/exam-format-app/",
+      "description": "阿凱老師的考卷格式自動校正系統可將 Word 試卷套用 A3、B4 或 A4 版面，整理表頭、欄距與題號縮排，檢查 PDF 頁數，並提供 DOCX 和 PDF 下載",
+      "image": "https://cagoooo.github.io/exam-format-app/static/assets/og-exam-format.png",
+      "applicationCategory": "EducationalApplication",
+      "operatingSystem": "Web",
+      "inLanguage": "zh-Hant-TW",
+      "author": {
+        "@type": "Person",
+        "name": "阿凱老師",
+        "url": "https://cagoooo.github.io/Akai/"
+      },
+      "subjectOf": [
+        "https://cagoooo.github.io/Akai/tool/116/",
+        "https://cagoooo.github.io/Akai/blog/exam-format-116-auto-proofreading/"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "@id": "https://cagoooo.github.io/exam-format-app/#faq",
+      "about": {
+        "@id": "https://cagoooo.github.io/exam-format-app/#app"
+      },
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Word 考卷怎麼排成 B4 雙欄？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "上傳 .doc 或 .docx，選「B4 橫式雙欄」或「B4 直式雙欄」，填好表頭與目標頁數，按「校正並輸出 Word」，再開啟 PDF 檢查分欄位置"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "數學考卷有寬表格，該選哪一種版面？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "可以先試「B4 直式單欄」，讓表格有較寬的空間，印前逐頁核對公式、圖片與作答空間，尤其要留意跨頁的題組"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "目標設兩頁，第三頁只多出幾行怎麼辦？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "先在原始 Word 刪除多餘空行，檢查表格列高和圖片大小，再重新轉換，若會擠壓作答空間，可採用系統建議的頁數"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "可以上傳 PDF 或自動校對答案嗎？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "線上版只接受 Word 檔，PDF 是輸出格式，工具處理版面和頁數，題意、題號順序、配分和答案仍由命題老師確認"
+          }
+        }
+      ]
+    }
+  ]
+}
   </script>
 </head>
 <body>
@@ -249,6 +317,18 @@
         <p>A3/B4/A4 頁面尺寸、欄數、欄距、頁邊距、表頭、中文字型、段落行距與題號縮排會重新套用；轉換後會同步檢查 PDF 頁數。</p>
       </div>
     </aside>
+    <section id="faq" class="exam-guide" aria-labelledby="guide-title">
+      <h2 id="guide-title">Word 考卷排版與印前檢查</h2>
+      <p>阿凱老師的考卷格式自動校正系統可將 Word 試卷套用 A3、B4 或 A4 版面，整理表頭、欄距與題號縮排，檢查 PDF 頁數，並提供 DOCX 和 PDF 下載</p>
+      <p>七種版型可選，A3、B4、A4 各有橫式與直式雙欄，另有 B4 直式單欄</p>
+      <div class="guide-questions">
+        <details open><summary>Word 考卷怎麼排成 B4 雙欄？</summary><p>上傳 .doc 或 .docx，選「B4 橫式雙欄」或「B4 直式雙欄」，填好表頭與目標頁數，按「校正並輸出 Word」，再開啟 PDF 檢查分欄位置</p></details>
+        <details><summary>數學考卷有寬表格，該選哪一種版面？</summary><p>可以先試「B4 直式單欄」，讓表格有較寬的空間，印前逐頁核對公式、圖片與作答空間，尤其要留意跨頁的題組</p></details>
+        <details><summary>目標設兩頁，第三頁只多出幾行怎麼辦？</summary><p>先在原始 Word 刪除多餘空行，檢查表格列高和圖片大小，再重新轉換，若會擠壓作答空間，可採用系統建議的頁數</p></details>
+        <details><summary>可以上傳 PDF 或自動校對答案嗎？</summary><p>線上版只接受 Word 檔，PDF 是輸出格式，工具處理版面和頁數，題意、題號順序、配分和答案仍由命題老師確認</p></details>
+      </div>
+      <p class="guide-links"><a href="https://cagoooo.github.io/Akai/tool/116/" target="_blank" rel="noopener noreferrer">工具介紹</a><a href="https://cagoooo.github.io/Akai/blog/exam-format-116-auto-proofreading/" target="_blank" rel="noopener noreferrer">試卷排版教學</a></p>
+    </section>
   </main>
 
   <footer class="site-footer">
@@ -269,11 +349,11 @@
     <div class="footer-bottom">
       <p class="site-credit">Made with <span class="site-credit__heart" aria-label="愛心">❤️</span> by
         <a href="https://cagoooo.github.io/Akai/" target="_blank" rel="noopener noreferrer" title="阿凱老師教育科技創新專區" class="site-credit__author">阿凱老師</a><span class="footer-school"><span class="footer-dot" aria-hidden="true">・</span>桃園市龍潭區石門國民小學</span></p>
-      <p class="version-tag">v2026.12.25-1</p>
+      <p class="version-tag">v2026.12.27-1</p>
     </div>
   </footer>
-  <script src="static/feedback.js?v=2026.12.25-1"></script>
-  <script src="static/app.js?v=2026.12.25-1"></script>
+  <script src="static/feedback.js?v=2026.12.27-1"></script>
+  <script src="static/app.js?v=2026.12.27-1"></script>
   <script src="static/sw-update.js?v=2026.12.08-1"></script>
 </body>
 </html>
