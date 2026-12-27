@@ -35,3 +35,47 @@
 ## 數學考卷公式與圖片排版要注意什麼？
 
 分數與根號建議用 Word 內建方程式編輯，行距避免固定值裁掉上下標，圖片可設為「與文字排列」並鎖定長寬比，另存 PDF 後放大檢查分數線、圖形標記與數字是否清晰
+
+## 七篇 Word 試卷排版圖文教學
+
+## [Word 考卷多出一頁怎麼辦？](https://cagoooo.github.io/exam-format-app/resources/extra-page/)
+
+先顯示段落標記，找出多餘的分頁符號、空白段落或表格尾端的段落，再決定是否調整間距，保留學生真正需要的作答空間
+
+仍有內容超出一頁時，先實際寫一遍答案，再決定接受多一頁或重新安排題組
+
+## [Word B4 考卷雙欄怎麼設定？](https://cagoooo.github.io/exam-format-app/resources/b4-columns/)
+
+先核對 B4 紙張尺寸和方向，再將題目區分成兩欄，若第二大題必須從右欄開始，請在題目前插入分欄符號
+
+轉檔可能重排原本的分欄位置，要以最後準備送印的 PDF 再檢查一次
+
+## [Word 考卷表格跑版怎麼辦？](https://cagoooo.github.io/exam-format-app/resources/tables/)
+
+先看整張表是否超出欄寬，再把多餘空間讓給文字較長的儲存格，若數字消失，還要檢查列高是否固定
+
+印前請逐一對照時刻和影長，尤其是 48 公分與 12 公分有沒有對錯欄
+
+## [Word 數學考卷的公式被切掉怎麼辦？](https://cagoooo.github.io/exam-format-app/resources/math/)
+
+先把公式所在段落從固定行高改成可伸展的行距，再檢查外層表格和文字方塊，最後放大 PDF 核對分數線、上下標與根號
+
+本例在測試環境中是間距太近，沒有遺失數字，若原檔已缺字，調整行距也無法補回
+
+## [Word 轉 PDF 字型跑掉怎麼辦？](https://cagoooo.github.io/exam-format-app/resources/fonts/)
+
+先比較原稿與 PDF 的同一行字，再從 PDF 文件內容查看實際字型，若轉檔環境缺字型，優先在有安裝該字型的電腦匯出
+
+兩張圖是刻意設定不同中文字型的實驗，未模擬字型遺失，線上校正會套用版型，未必保留原稿所有字型
+
+## [國小期末考試卷格式範本怎麼選？](https://cagoooo.github.io/exam-format-app/resources/templates/)
+
+先確認學校的紙張、方向和欄數，再依題型選擇 Word 範本，換好表頭後核算配分並試印一張
+
+下方是節錄的原創練習卷，請依學校規格補齊題目和配分，正式命題資料未經許可請勿上傳
+
+## [Word 考卷圖片亂跑、變形怎麼辦？](https://cagoooo.github.io/exam-format-app/resources/images/)
+
+先讓圖片跟著題目段落移動，鎖定長寬比後只調整寬度，確認圖片不超出欄界，再用 PDF 核對標示和題號
+
+實例只示範長寬比，圖形跑位仍要在原始 Word 逐題測試，尤其不要讓圖例蓋住選項

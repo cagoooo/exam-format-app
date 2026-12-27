@@ -25,3 +25,13 @@
 
 - [試卷範本下載與排版教學](https://cagoooo.github.io/exam-format-app/resources/)
 - [完整教學與範本清單](https://cagoooo.github.io/exam-format-app/llms-full.txt)
+
+## 七篇 Word 試卷排版圖文教學
+
+- [Word 考卷多出一頁怎麼辦？](https://cagoooo.github.io/exam-format-app/resources/extra-page/)
+- [Word B4 考卷雙欄怎麼設定？](https://cagoooo.github.io/exam-format-app/resources/b4-columns/)
+- [Word 考卷表格跑版怎麼辦？](https://cagoooo.github.io/exam-format-app/resources/tables/)
+- [Word 數學考卷的公式被切掉怎麼辦？](https://cagoooo.github.io/exam-format-app/resources/math/)
+- [Word 轉 PDF 字型跑掉怎麼辦？](https://cagoooo.github.io/exam-format-app/resources/fonts/)
+- [國小期末考試卷格式範本怎麼選？](https://cagoooo.github.io/exam-format-app/resources/templates/)
+- [Word 考卷圖片亂跑、變形怎麼辦？](https://cagoooo.github.io/exam-format-app/resources/images/)
