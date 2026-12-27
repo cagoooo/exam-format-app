@@ -1,0 +1,37 @@
+# 國小考卷 Word 範本下載與試卷排版教學｜阿凱老師
+
+下載五份原創 Word 試卷與 PDF 樣張，涵蓋國語、數學、自然，練習 B4 單雙欄、A4 隨堂測驗與 A3 定期評量排版
+
+- [範本下載與左右比較](https://cagoooo.github.io/exam-format-app/resources/)
+- [試卷校正](https://cagoooo.github.io/exam-format-app/)
+- [期末工具專區](https://cagoooo.github.io/Akai/term-end/)
+
+- B4 橫式雙欄 國語 校園觀察　[Word](https://cagoooo.github.io/exam-format-app/resources/b4-landscape.docx) / [PDF](https://cagoooo.github.io/exam-format-app/resources/b4-landscape.pdf)　把短文與閱讀題放在左欄，右欄留給延伸寫作
+- B4 直式雙欄 自然 影子的變化　[Word](https://cagoooo.github.io/exam-format-app/resources/b4-portrait.docx) / [PDF](https://cagoooo.github.io/exam-format-app/resources/b4-portrait.pdf)　由測量數據讀出趨勢，再設計觀察方法
+- B4 直式單欄 數學 校園市集　[Word](https://cagoooo.github.io/exam-format-app/resources/b4-math.docx) / [PDF](https://cagoooo.github.io/exam-format-app/resources/b4-math.pdf)　單欄保留長算式和直式演算空間
+- A4 直式雙欄 數學 隨堂測驗　[Word](https://cagoooo.github.io/exam-format-app/resources/a4-quiz.docx) / [PDF](https://cagoooo.github.io/exam-format-app/resources/a4-quiz.pdf)　用生活題檢查乘除法與單位換算
+- A3 橫式雙欄 國語 定期評量　[Word](https://cagoooo.github.io/exam-format-app/resources/a3-exam.docx) / [PDF](https://cagoooo.github.io/exam-format-app/resources/a3-exam.pdf)　左欄閱讀理解，右欄練習造句與提問
+
+## Word 考卷如何設定 B4 雙欄？
+
+先到「版面配置」選紙張大小，確認學校要的是 257 × 364 mm 的 B4，再選方向及「欄」的兩欄，想讓下一題從右欄頂端開始時，用「分隔設定」插入分欄符號，不必連按 Enter
+
+## 考卷多出一頁怎麼辦？
+
+用 Word 的 ¶ 顯示編輯標記，先找出空白段落、分頁符號和過高的表格列，再檢查圖片高度與段後間距，若最後只剩作答區，也要保留孩子能寫字的空間，必要時增加頁數
+
+## Word 試卷如何避免表格跑版？
+
+先選定紙張和欄寬，選取表格後用「自動調整」讓表格符合視窗，再固定欄寬，在表格內容的列設定取消「允許列超越頁分隔線」，若表格比一欄還寬，可改用 B4 單欄
+
+## 國小段考考卷格式怎麼設定？
+
+先核對學校要求的紙張、方向和頁數，換上學校、年級、科別和時間，保留班級、座號與姓名欄，再逐題核對配分及作答空間，最後印一份實際大小的樣張
+
+## 如何將 Word 考卷轉成 PDF 列印？
+
+用 Word 的「另存新檔」選 PDF，或在校正工具上傳可送往伺服器處理的 Word 檔，校正後下載 PDF，開啟檔案逐頁核對欄位與頁碼，在印表機選相同紙張和實際大小，先試印一份
+
+## 數學考卷公式與圖片排版要注意什麼？
+
+分數與根號建議用 Word 內建方程式編輯，行距避免固定值裁掉上下標，圖片可設為「與文字排列」並鎖定長寬比，另存 PDF 後放大檢查分數線、圖形標記與數字是否清晰

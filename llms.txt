@@ -22,3 +22,6 @@
 ## 可以上傳 PDF 或自動校對答案嗎？
 
 線上版只接受 Word 檔，PDF 是輸出格式，工具處理版面和頁數，題意、題號順序、配分和答案仍由命題老師確認
+
+- [試卷範本下載與排版教學](https://cagoooo.github.io/exam-format-app/resources/)
+- [完整教學與範本清單](https://cagoooo.github.io/exam-format-app/llms-full.txt)
