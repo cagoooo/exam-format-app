@@ -32,6 +32,7 @@ from docx import Document
 from lxml import etree, html as lxml_html
 from docx.table import Table
 from docx.text.paragraph import Paragraph
+from docx.text.run import Run
 from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
@@ -784,8 +785,238 @@ def find_all(element, expression: str) -> list:
     return etree._Element.xpath(element, expression, namespaces=nsmap)
 
 
+# ---------- Word 自動編號 ----------
+# 自動編號的題號不在文字裡，是 Word 開檔時照「編號設定」算出來的，只抄文字題號就會整個不見。
+# 作法是把編號設定一起帶到新文件，題號仍由 Word 計算，老師之後增刪題目也會自動重編。
+# 縮排可用長度（twips）或「幾個字」設定；中文版 Word 常留下「0 個字」代表沒設定，LibreOffice 卻會當成縮排歸零。
+INDENT_SIDES = (
+    (("w:left", "w:start"), ("w:leftChars", "w:startChars")),
+    (("w:hanging", "w:firstLine"), ("w:hangingChars", "w:firstLineChars")),
+)
+# 只用來判斷「這一段像不像大題標題或題目」，不需要算出真正的號碼。
+SAMPLE_DIGITS = {
+    "decimal": "1", "decimalZero": "1", "decimalFullWidth": "1", "decimalHalfWidth": "1",
+    "taiwaneseCounting": "一", "taiwaneseCountingThousand": "一", "taiwaneseDigital": "一",
+    "chineseCounting": "一", "chineseCountingThousand": "一", "ideographDigital": "一", "japaneseCounting": "一",
+    "ideographLegalTraditional": "壹", "chineseLegalSimplified": "壹",
+    "ideographTraditional": "甲", "none": "",
+}
+
+
+@dataclass(frozen=True)
+class ParagraphNumber:
+    num_id: str
+    level: str
+    indent: dict  # 換算好的實際縮排
+    sample: str  # 題號的樣子（例如「一、」「1.」），看不到題號時是空字串
+    bold: bool
+
+
+def numbering_part(document: Document):
+    return next((rel.target_part for rel in document.part.rels.values() if rel.reltype == RT.NUMBERING), None)
+
+
+def child_value(parent, tag: str) -> str | None:
+    node = parent.find(qn(tag)) if parent is not None else None
+    return node.get(qn("w:val")) if node is not None else None
+
+
+def is_on(parent, tag: str) -> bool:
+    node = parent.find(qn(tag)) if parent is not None else None
+    return node is not None and node.get(qn("w:val")) not in ("0", "false", "off")
+
+
+def sample_label(level) -> str:
+    formats = [node.get(qn("w:val")) for node in level.iter(qn("w:numFmt"))]
+    digit = SAMPLE_DIGITS.get(formats[-1] if formats else "decimal", "A")
+    return re.sub(r"%\d", digit, child_value(level, "w:lvlText") or "")
+
+
+def effective_indent(nodes: list) -> dict:
+    """由近到遠（段落、樣式、編號設定）找出真正生效的左邊縮排與題號凸排。"""
+    indent: dict = {}
+    for lengths, chars in INDENT_SIDES:
+        cancelled = False
+        for node in nodes:
+            length = next((name for name in lengths if node.get(qn(name)) is not None), None)
+            char = next((name for name in chars if node.get(qn(name)) is not None), None)
+            if length:
+                indent[length] = node.get(qn(length))
+                break
+            if char and node.get(qn(char)) != "0" and not cancelled:
+                indent[char] = node.get(qn(char))
+                break
+            cancelled = cancelled or bool(char)
+    return indent
+
+
+class Numbering:
+    """查出每一段實際套用的編號：可能直接設在段落上，也可能由樣式帶進來。"""
+
+    def __init__(self, document: Document):
+        part = numbering_part(document)
+        root = part.element if part is not None else None
+        found = (lambda tag: root.findall(qn(tag))) if root is not None else (lambda tag: [])
+        self.nums = {node.get(qn("w:numId")): node for node in found("w:num")}
+        self.abstracts = {node.get(qn("w:abstractNumId")): node for node in found("w:abstractNum")}
+        self.styles = {node.get(qn("w:styleId")): node for node in document.styles.element.findall(qn("w:style"))}
+        self.default_style = next(
+            (key for key, node in self.styles.items()
+             if node.get(qn("w:type")) == "paragraph" and node.get(qn("w:default")) in ("1", "true", "on")),
+            None,
+        )
+
+    def linked_abstract(self, abstract):
+        """編號設定可能只寫「照某個清單樣式」，真正的內容在那個樣式指到的地方。"""
+        style = self.styles.get(child_value(abstract, "w:numStyleLink"))
+        num_ids = style.xpath("./w:pPr/w:numPr/w:numId/@w:val") if style is not None else []
+        num = self.nums.get(num_ids[0]) if num_ids else None
+        return self.abstracts.get(child_value(num, "w:abstractNumId"))
+
+    def levels(self, num_id: str) -> dict:
+        num = self.nums.get(num_id)
+        abstract = self.abstracts.get(child_value(num, "w:abstractNumId"))
+        if abstract is None:
+            return {}
+        if not abstract.findall(qn("w:lvl")):
+            linked = self.linked_abstract(abstract)
+            abstract = linked if linked is not None else abstract
+        levels = {level.get(qn("w:ilvl")): level for level in abstract.findall(qn("w:lvl"))}
+        levels.update({level.get(qn("w:ilvl")): level for level in num.findall(f"{qn('w:lvlOverride')}/{qn('w:lvl')}")})
+        return levels
+
+    def style_chain(self, p_pr) -> list[tuple[str, object]]:
+        chain = []
+        style_id = child_value(p_pr, "w:pStyle") or self.default_style
+        while style_id in self.styles and style_id not in [key for key, _props in chain]:
+            style = self.styles[style_id]
+            chain.append((style_id, style.find(qn("w:pPr"))))
+            style_id = child_value(style, "w:basedOn")
+        return chain
+
+    def of(self, paragraph_xml) -> ParagraphNumber | None:
+        own = paragraph_xml.find(qn("w:pPr"))
+        num_id = level = None
+        indents: list = []
+        styles: list[str] = []
+        for style_id, props in [(None, own), *self.style_chain(own)]:
+            if style_id:
+                styles.append(style_id)
+            if props is None:
+                continue
+            indents += props.findall(qn("w:ind"))
+            num_pr = props.find(qn("w:numPr"))
+            level = level or child_value(num_pr, "w:ilvl")
+            num_id = child_value(num_pr, "w:numId")
+            if num_id:
+                break
+        levels = self.levels(num_id) if num_id and num_id != "0" else {}
+        # 由樣式帶編號時，第幾層以「編號設定裡綁定這個樣式的那一層」為準。
+        by_style = next((key for name in styles for key, node in levels.items() if child_value(node, "w:pStyle") == name), None)
+        level = by_style or level or "0"
+        if level not in levels:
+            return None
+        indents += levels[level].findall(f"{qn('w:pPr')}/{qn('w:ind')}")
+        mark = own.find(qn("w:rPr")) if own is not None else None
+        return ParagraphNumber(num_id, level, effective_indent(indents), sample_label(levels[level]), is_on(mark, "w:b"))
+
+
+def write_number(paragraph_xml, number: ParagraphNumber | None) -> None:
+    """把查到的編號直接寫在段落上；換到新文件後，原本的樣式不一定還在。"""
+    p_pr = paragraph_xml.get_or_add_pPr()
+    if number is None:
+        # 指到不存在的編號時拿掉，免得接到新文件的其他編號；0 代表「刻意不要編號」，要留著。
+        if p_pr.numPr is not None and child_value(p_pr.numPr, "w:numId") != "0":
+            p_pr.remove(p_pr.numPr)
+        return
+    num_pr = p_pr.get_or_add_numPr()
+    num_pr.get_or_add_ilvl().val = int(number.level)
+    num_pr.get_or_add_numId().val = int(number.num_id)
+    if not number.indent:
+        return
+    ind = p_pr.get_or_add_ind()
+    for name in (name for side in INDENT_SIDES for names in side for name in names):
+        ind.attrib.pop(qn(name), None)
+    if p_pr.pStyle is not None:
+        # 還掛著原本樣式的段落，要明寫 0 個字，才不會被樣式裡的「縮排 2 個字」蓋過去。
+        ind.set(qn("w:leftChars"), "0")
+        ind.set(qn("w:firstLineChars"), "0")
+    for name, value in number.indent.items():
+        ind.set(qn(name), value)
+
+
+def copy_with_numbers(element, numbering: Numbering):
+    """複製段落或表格，裡面每一段的編號都直接寫明。"""
+    copied = deepcopy(element)
+    for source, target in zip(element.iter(qn("w:p")), copied.iter(qn("w:p"))):
+        number = numbering.of(source)
+        if number or source.find(f"{qn('w:pPr')}/{qn('w:numPr')}") is not None:
+            write_number(target, number)
+    return copied
+
+
+def used_num_ids(blocks: list[dict]) -> set[str]:
+    ids = {block["number"].num_id for block in blocks if block.get("number")}
+    for block in blocks:
+        if block.get("xml") is not None:
+            ids.update(block["xml"].xpath(".//w:numPr/w:numId/@w:val"))
+    return ids - {"0"}
+
+
+def import_numbering(document: Document, source: Document) -> None:
+    """整份編號設定換成原檔的；新文件自帶的編號（1 號是黑點）用不到。"""
+    source_part = numbering_part(source)
+    if source_part is None:
+        return
+    numbering = Numbering(source)
+    root = deepcopy(source_part.element)
+    for abstract in root.findall(qn("w:abstractNum")):
+        if not abstract.findall(qn("w:lvl")):
+            linked = numbering.linked_abstract(abstract)
+            abstract.extend(deepcopy(level) for level in (linked.findall(qn("w:lvl")) if linked is not None else []))
+    # 這些設定指向原檔的樣式與圖片，新文件沒有，留著會讓 Word 找不到對象。
+    for tag in ("numPicBullet", "numStyleLink", "styleLink", "lvlPicBulletId", "pStyle"):
+        for node in list(root.iter(qn(f"w:{tag}"))):
+            node.getparent().remove(node)
+    numbering_part(document)._element = root
+    for node in document.styles.element.xpath(".//w:pPr/w:numPr"):
+        node.getparent().remove(node)
+
+
+def follow_text_font(document: Document, num_ids: set[str]) -> None:
+    """題號的字型字級改成跟著題目文字，否則文字縮成 11pt、題號還是原檔的大字。項目符號的字型要留著，不然符號會變。"""
+    numbering = Numbering(document)
+    for num_id in num_ids:
+        for level in numbering.levels(num_id).values():
+            props = level.find(qn("w:rPr"))
+            if props is None:
+                continue
+            tags = ["w:sz", "w:szCs"] + ([] if child_value(level, "w:numFmt") == "bullet" else ["w:rFonts"])
+            for tag in tags:
+                for node in props.findall(qn(tag)):
+                    props.remove(node)
+
+
+def set_number_font(paragraph: Paragraph, font: str, size: int, bold: bool | None = None) -> None:
+    """題號的字型字級看段落結尾的標記，要跟文字設成一樣。"""
+    p_pr = paragraph._p.get_or_add_pPr()
+    mark = p_pr.find(qn("w:rPr"))
+    holder = Run(OxmlElement("w:r"), paragraph)
+    holder._r.append(mark if mark is not None else OxmlElement("w:rPr"))
+    set_run_font(holder, font, size)
+    if bold:
+        holder.bold = True
+    p_pr.insert_element_before(holder._r.rPr, "w:sectPr", "w:pPrChange")
+
+
+def has_number(paragraph: Paragraph) -> bool:
+    p_pr = paragraph._p.pPr
+    return p_pr is not None and p_pr.numPr is not None and child_value(p_pr.numPr, "w:numId") != "0"
+
+
 def iter_docx_blocks(path: Path) -> list[dict]:
     doc = Document(str(path))
+    numbering = Numbering(doc)
     blocks: list[dict] = []
 
     for index, child in enumerate(body_elements(doc)):
@@ -800,7 +1031,9 @@ def iter_docx_blocks(path: Path) -> list[dict]:
             # 公式、注音、文字方塊、舊式物件無法用純文字重建，整段保留原始 XML。
             preserve_xml = has_formula or has_ruby or has_textbox or has_object
             images = collect_image_rels(child, doc.part)
-            if text or images or preserve_xml:
+            number = numbering.of(child)
+            # 只有題號、留給學生寫的空白題也要留著，不然後面的題號會全部往前跳。
+            if text or images or preserve_xml or (number and number.sample):
                 blocks.append(
                     {
                         "type": "paragraph",
@@ -808,7 +1041,8 @@ def iter_docx_blocks(path: Path) -> list[dict]:
                         "text": text,
                         "runs": paragraph_runs(paragraph),
                         "images": images,
-                        "xml": deepcopy(child) if preserve_xml else None,
+                        "xml": copy_with_numbers(child, numbering) if preserve_xml else None,
+                        "number": number,
                         "preserve_xml": preserve_xml,
                         "has_formula": has_formula,
                         "has_ruby": has_ruby,
@@ -831,7 +1065,7 @@ def iter_docx_blocks(path: Path) -> list[dict]:
                         "type": "table",
                         "index": index,
                         "rows": rows or [[""]],
-                        "xml": deepcopy(child),
+                        "xml": copy_with_numbers(child, numbering),
                         "images": table_images,
                         "links": collect_external_links(child, doc.part),
                     }
@@ -1060,6 +1294,16 @@ def relink_xml(document: Document, xml, images: dict[str, dict], links: dict[str
     """把原文件的圖片、超連結關係接到新文件；接不到的關係（如 MathType 的 OLE 本體）拿掉，避免 Word 開檔說檔案損毀。"""
     for node in xml.xpath(DANGLING_XPATH):
         node.getparent().remove(node)
+    # 新文件沒有的段落樣式也拿掉：Word 會當成內文，LibreOffice 則會連自動編號的題號一起不顯示。
+    known_styles = {style.style_id for style in document.styles}
+    for node in xml.xpath(".//w:pStyle"):
+        if node.get(qn("w:val")) not in known_styles:
+            p_pr = node.getparent()
+            p_pr.remove(node)
+            for ind in p_pr.findall(qn("w:ind")):
+                for name in ("w:leftChars", "w:firstLineChars"):
+                    if ind.get(qn(name)) == "0":  # 樣式不在了，用來蓋過樣式的「0 個字」也不需要
+                        del ind.attrib[qn(name)]
     # 記「哪個節點的哪個屬性已接好」，不能只比對編號：原檔的舊編號可能剛好等於新圖片的編號，
     # 沒接到的 OLE 本體就會指到圖片，Word 回報檔案損毀（同一行有多個公式物件時最容易發生）。
     linked: set[tuple] = set()
@@ -1102,6 +1346,7 @@ def insert_paragraph_xml(
     profile: ExamProfile,
     images: list[dict] | None = None,
     links: dict[str, str] | None = None,
+    number: ParagraphNumber | None = None,
 ) -> Paragraph:
     relink_xml(document, paragraph_xml, {image["rel_id"]: image for image in images or [] if image.get("rel_id")}, links)
     body = document._body._element
@@ -1118,12 +1363,14 @@ def insert_paragraph_xml(
     source_text = normalize_text(paragraph.text)
     apply_paragraph_keep_options(
         paragraph,
-        keep_next=looks_like_section_heading(source_text),
+        keep_next=looks_like_section_heading((number.sample if number else "") + source_text),
         keep_lines=bool(block_text_len := len(source_text)) and block_text_len <= 180,
     )
     for run in paragraph.runs:
         if run.text:
             set_run_font(run, profile.font, profile.body_size)
+    if number:
+        set_number_font(paragraph, profile.font, profile.body_size)
     return paragraph
 
 
@@ -1187,6 +1434,8 @@ def insert_table_xml(
                 paragraph.paragraph_format.line_spacing = Pt(max(10, profile.line_spacing - compact_level))
                 for run in paragraph.runs:
                     set_run_font(run, profile.font, profile.table_font_size)
+                if has_number(paragraph):
+                    set_number_font(paragraph, profile.font, profile.table_font_size)
     apply_table_cell_margins(table, compact_level)
     apply_table_keep_options(table)
     return table
@@ -1358,30 +1607,36 @@ def add_body(document: Document, profile: ExamProfile, blocks: list[dict], compa
     for block in blocks:
         if block["type"] == "paragraph":
             if block.get("preserve_xml") and block.get("xml") is not None:
-                insert_paragraph_xml(document, deepcopy(block["xml"]), profile, block.get("images"), block.get("links"))
+                insert_paragraph_xml(document, deepcopy(block["xml"]), profile, block.get("images"), block.get("links"), block.get("number"))
                 continue
             text = normalize_text(block.get("text", ""))
-            if text:
+            number = block.get("number")
+            if text or number:
                 # 段落內的換行（Shift+Enter）保留成同一段裡的換行，不再拆段，避免整段文字被重複輸出。
-                first_line = normalize_text(text.splitlines()[0])
+                first_line = (number.sample if number else "") + normalize_text((text.splitlines() or [""])[0])
                 p = document.add_paragraph()
                 p.paragraph_format.space_before = Pt(0)
                 p.paragraph_format.space_after = Pt(0)
                 p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
                 p.paragraph_format.line_spacing = Pt(profile.line_spacing)
-                if looks_like_question(first_line):
+                is_question = looks_like_question(first_line)
+                size = profile.question_size if is_question else profile.body_size
+                if number:
+                    write_number(p._p, number)  # 縮排由編號設定決定，題號和文字才不會疊在一起
+                elif is_question:
                     p.paragraph_format.first_line_indent = Twips(-280)
                     p.paragraph_format.left_indent = Twips(280)
-                    size = profile.question_size
                 else:
                     p.paragraph_format.first_line_indent = Twips(0)
-                    size = profile.body_size
                 apply_paragraph_keep_options(
                     p,
                     keep_next=looks_like_section_heading(first_line),
                     keep_lines=len(text) <= 180,
                 )
-                add_styled_runs(p, block.get("runs", []), text, profile.font, size)
+                if text:
+                    add_styled_runs(p, block.get("runs", []), text, profile.font, size)
+                if number:
+                    set_number_font(p, profile.font, size, number.bold)
             add_block_images(document, profile, block.get("images", []), compact_level)
         elif block["type"] == "table":
             if block.get("xml") is not None:
@@ -1509,6 +1764,8 @@ def build_adjustment_summary(base_profile: ExamProfile, profile: ExamProfile, st
     ]
     if stats.get("formulas") or stats.get("ruby"):
         summary.append(f"已保留特殊內容：Word 公式 {stats.get('formulas', 0)} 段、注音 ruby {stats.get('ruby', 0)} 段。")
+    if stats.get("numbered"):
+        summary.append(f"已保留 Word 自動編號 {stats['numbered']} 段，題號照原檔的格式；之後在 Word 增刪題目，題號會自動重排。")
     if stats.get("textboxes"):
         summary.append(f"已原樣保留文字方塊或圖案 {stats['textboxes']} 段，請下載後確認位置沒有重疊。")
     if stats.get("objects"):
@@ -1636,6 +1893,7 @@ def is_title_complete(text: str) -> bool:
 
 def find_own_title(document: Document) -> OwnTitle | None:
     elements = body_elements(document)
+    numbering = Numbering(document)
     seen = ""
     end = 0
     marks: list[int] = []
@@ -1652,8 +1910,8 @@ def find_own_title(document: Document) -> OwnTitle | None:
                 break
             if not is_title_like(text):
                 break
-        elif len(text) > TITLE_LINE_MAX or looks_like_question(text) or looks_like_section_heading(text):
-            break
+        elif len(text) > TITLE_LINE_MAX or looks_like_question(text) or looks_like_section_heading(text) or numbering.of(element):
+            break  # 有自動編號的是大題或題目，不是標題
         elif not is_title_like(text):
             continue
         seen += text
@@ -1883,6 +2141,7 @@ def build_titled_docx(source: Path, output: Path, profile: ExamProfile, blocks: 
         for grid in body_section._sectPr.xpath("./w:docGrid[@w:type]"):
             del grid.attrib[qn("w:type")]  # 題目用固定行高，不跟著原檔的格線對齊
     fit_title_region(document, title, old_widths, profile.width)
+    follow_text_font(document, used_num_ids(blocks))
     if blocks:
         add_body(document, profile, blocks, compact_level)
     else:
@@ -1908,6 +2167,8 @@ def build_exam_docx(source: Path, output: Path, profile: ExamProfile, form: dict
         document = Document()
         set_document_defaults(document, profile)
         set_section(profile, document)
+        import_numbering(document, source_document)
+        follow_text_font(document, used_num_ids(blocks))
         add_exam_header(document, profile, form)
         add_body(document, profile, blocks, compact_level)
         add_document_guards(document)
@@ -1920,6 +2181,8 @@ def build_exam_docx(source: Path, output: Path, profile: ExamProfile, form: dict
         "ruby": sum(1 for b in blocks if b.get("has_ruby")),
         "textboxes": sum(1 for b in blocks if b.get("has_textbox")),
         "objects": sum(1 for b in blocks if b.get("has_object")),
+        "numbered": sum(1 for b in blocks if b.get("number") and b["number"].sample)
+        + sum(len(b["xml"].xpath(".//w:numPr[w:numId/@w:val != '0']")) for b in blocks if b["type"] == "table"),
         "diagnostics": analyze_layout_risks(blocks, profile),
         "header": header,
     }
@@ -2260,7 +2523,7 @@ def convert():
         pdf_error=result["pdf_error"],
         paragraphs=stats.get("paragraphs"), tables=stats.get("tables"), formulas=stats.get("formulas"),
         textboxes=stats.get("textboxes"), objects=stats.get("objects"),
-        header=stats.get("header"), preserve_reason=stats.get("preserve_reason"), **usage,
+        header=stats.get("header"), preserve_reason=stats.get("preserve_reason"), numbered=stats.get("numbered"), **usage,
     )
     return jsonify(payload)
 
