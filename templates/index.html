@@ -162,6 +162,27 @@
         </section>
 
         <section class="panel fields-panel">
+          <fieldset class="header-mode">
+            <legend>考卷標題（表頭）</legend>
+            <div class="header-mode-options">
+              <label class="profile-card">
+                <input type="radio" name="header_mode" value="auto" checked>
+                <span>自動判斷（推薦）</span>
+                <small>原檔已有標題就照原樣保留，沒有才加上系統表頭</small>
+              </label>
+              <label class="profile-card">
+                <input type="radio" name="header_mode" value="keep">
+                <span>保留我的標題</span>
+                <small>學校規定固定格式時選這個，不會換成系統表頭</small>
+              </label>
+              <label class="profile-card">
+                <input type="radio" name="header_mode" value="system">
+                <span>改用系統表頭</span>
+                <small>拿掉原檔的標題，用下方欄位重新製作</small>
+              </label>
+            </div>
+            <p class="header-mode-note">已選擇保留標題，下方校名、科別等欄位不會印在考卷上，只有「目標頁數」有作用</p>
+          </fieldset>
           <div class="field-row wide">
             <label>學校</label>
             <input name="school" value="桃園市龍潭區石門國民小學">
@@ -194,7 +215,7 @@
             <label>時間</label>
             <input name="duration" placeholder="40 分鐘">
           </div>
-          <div class="field-row">
+          <div class="field-row pages-row">
             <label>目標頁數</label>
             <input name="target_pages" value="2" inputmode="numeric">
           </div>
@@ -228,7 +249,7 @@
       <div class="rule-list">
         <p class="privacy-note">🔒 考卷只用於這次轉換：轉換完成後，伺服器上的原始檔與結果會立即刪除（超過 24MB 的大檔最多保留 30 分鐘供下載），不會長期保存。</p>
         <h3>固定規則</h3>
-        <p>A3/B4/A4 頁面尺寸、欄數、欄距、頁邊距、表頭、中文字型、段落行距與題號縮排會重新套用；若可匯出 PDF，會同步檢查頁數。</p>
+        <p>A3/B4/A4 頁面尺寸、欄數、欄距、頁邊距、中文字型、段落行距與題號縮排會重新套用，原檔的標題預設照原樣保留；若可匯出 PDF，會同步檢查頁數。</p>
       </div>
     </aside>
   </main>

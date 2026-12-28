@@ -1,4 +1,4 @@
-const BUILD_VERSION = '2026.12.27-3';
+const BUILD_VERSION = '2026.12.28-1';
 const CACHE_NAME = `exam-format-app-${BUILD_VERSION}`;
 const PRECACHE = [
   './',

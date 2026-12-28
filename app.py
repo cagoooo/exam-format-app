@@ -29,17 +29,17 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
 from docx import Document
-from lxml import html as lxml_html
+from lxml import etree, html as lxml_html
 from docx.table import Table
 from docx.text.paragraph import Paragraph
-from docx.enum.section import WD_ORIENT
+from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.part import Part
 from docx.oxml import OxmlElement
-from docx.oxml.ns import qn
+from docx.oxml.ns import nsmap, qn
 from docx.shared import Inches, Pt, Twips
 
 
@@ -221,7 +221,7 @@ CLIENT_ERROR_KINDS = {
     "script": "網頁程式錯誤",
     "file": "手機或電腦讀不到所選檔案",
 }
-CLIENT_ACTIONS = {"analyze": "分析原始檔", "convert": "校正並輸出", "clear": "清除", "page": "瀏覽網頁", "feedback": "送出回報"}
+CLIENT_ACTIONS = {"select": "選擇檔案", "analyze": "分析原始檔", "convert": "校正並輸出", "clear": "清除", "page": "瀏覽網頁", "feedback": "送出回報"}
 PAGE_STATES = {"visible": "一直在前景", "hidden": "失敗時在背景", "went-hidden": "途中曾切到背景（切 App、鎖螢幕）"}
 _notify_lock = threading.Lock()
 _rate_hits: dict[str, list[float]] = {}
@@ -774,11 +774,21 @@ def _prepare_word_source(path: Path) -> Path:
             raise RuntimeError(f"無法讀取這個 Word 檔：{type(exc).__name__}；LibreOffice 也無法轉換（{convert_exc}）") from exc
 
 
+def body_elements(document: Document) -> list:
+    """內文最上層的元素（不含最後的版面設定），標題偵測與內容讀取用同一套編號。"""
+    return [child for child in document.element.body if child.tag != qn("w:sectPr")]
+
+
+def find_all(element, expression: str) -> list:
+    """內文最上層可能有 python-docx 不認得的元素（書籤、內容控制項），要自己帶命名空間才查得動。"""
+    return etree._Element.xpath(element, expression, namespaces=nsmap)
+
+
 def iter_docx_blocks(path: Path) -> list[dict]:
     doc = Document(str(path))
     blocks: list[dict] = []
 
-    for child in doc.element.body.iterchildren():
+    for index, child in enumerate(body_elements(doc)):
         if child.tag == qn("w:p"):
             paragraph = Paragraph(child, doc)
             text = normalize_text(paragraph.text)
@@ -794,6 +804,7 @@ def iter_docx_blocks(path: Path) -> list[dict]:
                 blocks.append(
                     {
                         "type": "paragraph",
+                        "index": index,
                         "text": text,
                         "runs": paragraph_runs(paragraph),
                         "images": images,
@@ -818,6 +829,7 @@ def iter_docx_blocks(path: Path) -> list[dict]:
                 blocks.append(
                     {
                         "type": "table",
+                        "index": index,
                         "rows": rows or [[""]],
                         "xml": deepcopy(child),
                         "images": table_images,
@@ -1198,8 +1210,39 @@ def set_document_defaults(document: Document, profile: ExamProfile) -> None:
     normal.paragraph_format.line_spacing = Pt(profile.line_spacing)
 
 
-def set_section(profile: ExamProfile, document: Document) -> None:
-    section = document.sections[0]
+# w:cols 在 OOXML CT_SectPr 裡必須排在這些元素之前，順序錯了 Word 可能打不開。
+AFTER_COLS_TAGS = tuple(qn(f"w:{name}") for name in (
+    "formProt", "vAlign", "noEndnote", "titlePg", "textDirection", "bidi", "rtlGutter", "docGrid", "printerSettings", "sectPrChange",
+))
+
+
+def section_columns(sect_pr):
+    cols = sect_pr.find(qn("w:cols"))
+    if cols is None:
+        cols = OxmlElement("w:cols")
+        after = next((child for child in sect_pr if child.tag in AFTER_COLS_TAGS), None)
+        if after is None:
+            sect_pr.append(cols)
+        else:
+            after.addprevious(cols)
+    return cols
+
+
+def set_columns(sect_pr, count: int, space: int, separator: bool = False) -> None:
+    """改成等寬分欄；原檔若設過「各欄不同寬」要先清掉，否則新的欄數不會生效。"""
+    cols = section_columns(sect_pr)
+    for child in list(cols):
+        cols.remove(child)
+    for name in ("equalWidth", "sep"):
+        cols.attrib.pop(qn(f"w:{name}"), None)
+    cols.set(qn("w:num"), str(count))
+    cols.set(qn("w:space"), str(space))
+    if separator:
+        cols.set(qn("w:sep"), "1")
+
+
+def set_section(profile: ExamProfile, document: Document, section=None) -> None:
+    section = section or document.sections[0]
     section.orientation = WD_ORIENT.PORTRAIT
     section.page_width = Twips(profile.width)
     section.page_height = Twips(profile.height)
@@ -1210,17 +1253,7 @@ def set_section(profile: ExamProfile, document: Document) -> None:
     section.header_distance = Twips(profile.header_footer[0])
     section.footer_distance = Twips(profile.header_footer[1])
 
-    sect_pr = section._sectPr
-    cols = sect_pr.xpath("./w:cols")
-    cols_el = cols[0] if cols else OxmlElement("w:cols")
-    if not cols:
-        sect_pr.append(cols_el)
-    cols_el.set(qn("w:num"), str(profile.columns))
-    cols_el.set(qn("w:space"), str(profile.column_space))
-    if profile.column_separator:
-        cols_el.set(qn("w:sep"), "1")
-    elif qn("w:sep") in cols_el.attrib:
-        del cols_el.attrib[qn("w:sep")]
+    set_columns(section._sectPr, profile.columns, profile.column_space, profile.column_separator)
 
 
 def apply_table_grid(table: Table) -> None:
@@ -1448,13 +1481,29 @@ def compact_profile(profile: ExamProfile, level: int) -> ExamProfile:
     )
 
 
+HEADER_NOTES = {
+    "kept": "考卷標題：照原樣保留您檔案裡的標題，沒有另外加上系統表頭（校名、科別等欄位這次沒有套用）；想換成系統表頭，請在「考卷標題」選「改用系統表頭」再轉一次。",
+    "replaced": "考卷標題：已把原檔開頭的標題換成系統表頭；想留住原本的標題，請在「考卷標題」選「保留我的標題」再轉一次。",
+    "system": "考卷標題：已加上系統表頭；如果原檔已有標題、因此出現兩個，請在「考卷標題」選「保留我的標題」再轉一次。",
+}
+PRESERVE_REASONS = {
+    "objects": "這份考卷已有圖片或公式物件",
+    "vertical": "這是直書考卷",
+    "title": "這份考卷的標題和題目連在一起，沒辦法只分開標題",
+}
+
+
 def build_adjustment_summary(base_profile: ExamProfile, profile: ExamProfile, stats: dict, compact_level: int) -> list[str]:
+    header_note = HEADER_NOTES.get(stats.get("header"))
+    header_lines = [header_note] if header_note else []
     if stats.get("preserved"):
-        summary = ["這份考卷已有圖片或公式物件，保留原本的排版（題號、空白作答區、圖的位置），只套用紙張大小、頁邊距、欄距與中文字型。"]
+        reason = PRESERVE_REASONS.get(stats.get("preserve_reason"), PRESERVE_REASONS["objects"])
+        summary = [*header_lines, f"{reason}，保留原本的排版（題號、空白作答區、圖的位置），只套用紙張大小、頁邊距、欄距與中文字型。"]
         if compact_level > 0:
             summary.append("頁數鎖定：只縮小頁邊距與欄距，字級與行距維持原樣。")
         return summary
     summary = [
+        *header_lines,
         "已重新套用固定頁面、欄距、頁邊距、中文字型、題號縮排與 PDF 頁數檢查。",
         "已套用大題不斷頁：大題標題盡量與下一段同頁，短題目段落盡量不拆行，表格列盡量不跨頁切開。",
     ]
@@ -1541,6 +1590,187 @@ def has_own_title(document: Document) -> bool:
     return bool(re.search(r"(國民小學|國小|國中|中學)", head) and re.search(r"(評量|考|測驗|試卷)", head))
 
 
+# ---------- 原檔標題（各校固定格式） ----------
+# 很多學校規定標題表格的格式不能動。以前不管原檔有沒有標題都另外加系統表頭，
+# 原本的標題又被當成一般內文縮成小字，結果一張考卷出現兩個標題。
+HEADER_MODES = ("auto", "keep", "system")
+TITLE_SCHOOL = re.compile(r"(國民小學|國民中學|國小|國中|小學|中學)")
+TITLE_EXAM = re.compile(r"(學年度|學期|評量|測驗|考試|考卷|試卷|試題|檢測|學習單|[期段月]考|期[中末])")
+TITLE_LABELS = re.compile(r"(姓名|座號|班級|年[_＿]*班|科別|命題|審題|得分|成績|分數|簽章|簽名)")
+SENTENCE_MARKS = re.compile(r"[，。？！?!；]")
+TITLE_SCAN_ELEMENTS = 12
+TITLE_LINE_MAX = 80
+TITLE_TABLE_MAX = 160
+TITLE_TABLE_ROWS = 12
+VERTICAL_TEXT = {"tbRl", "tbRlV", "tbV"}
+
+
+@dataclass(frozen=True)
+class OwnTitle:
+    """原檔開頭的標題：前 end 個元素屬於標題區，marks 是其中確定是標題的元素。"""
+    end: int = 0
+    marks: tuple[int, ...] = ()
+    embedded: bool = False  # 標題和題目做在同一個大表格，無法分開處理
+
+
+def title_text(element) -> str:
+    """去掉所有空白的文字（標題常用空白撐開，例如「姓　名」）；文字方塊的相容備份內容不重複計算。"""
+    nodes = find_all(element, ".//w:t[not(ancestor::*[local-name()='Fallback'])]")
+    return re.sub(r"\s+", "", "".join(node.text or "" for node in nodes))
+
+
+def title_labels(text: str) -> int:
+    return len(set(TITLE_LABELS.findall(text)))
+
+
+def is_title_like(text: str) -> bool:
+    if SENTENCE_MARKS.search(text) and title_labels(text) < 2:
+        return False  # 有逗號、句號的多半是題目或說明，不是標題
+    return bool(TITLE_SCHOOL.search(text) or TITLE_EXAM.search(text) or title_labels(text))
+
+
+def is_title_complete(text: str) -> bool:
+    """看到「校名＋考試名稱」、學年度，或兩個以上的姓名／座號類欄位，才算真的有標題。"""
+    return bool(TITLE_SCHOOL.search(text) and TITLE_EXAM.search(text)) or "學年度" in text or title_labels(text) >= 2
+
+
+def find_own_title(document: Document) -> OwnTitle | None:
+    elements = body_elements(document)
+    seen = ""
+    end = 0
+    marks: list[int] = []
+    for index, element in enumerate(elements[:TITLE_SCAN_ELEMENTS]):
+        text = title_text(element)
+        if not text:
+            continue
+        if element.tag == qn("w:tbl"):
+            rows = element.xpath("./w:tr")
+            if len(text) > TITLE_TABLE_MAX or len(rows) > TITLE_TABLE_ROWS:
+                head = "".join(title_text(row) for row in rows[:3])
+                if len(head) <= TITLE_TABLE_MAX and is_title_like(head) and is_title_complete(seen + head):
+                    return OwnTitle(embedded=True)
+                break
+            if not is_title_like(text):
+                break
+        elif len(text) > TITLE_LINE_MAX or looks_like_question(text) or looks_like_section_heading(text):
+            break
+        elif not is_title_like(text):
+            continue
+        seen += text
+        marks.append(index)
+        if is_title_complete(seen):
+            end = index + 1
+    if end:
+        marks = [index for index in marks if index < end]
+        # 標題自成一個區段時，把緊接在後的分節段落一起算進標題區。
+        for index in range(end, len(elements)):
+            if elements[index].tag != qn("w:p") or title_text(elements[index]) or find_all(elements[index], LAYOUT_OBJECT_XPATH):
+                break
+            if find_all(elements[index], "./w:pPr/w:sectPr"):
+                end = index + 1
+                marks.append(index)
+                break
+        return OwnTitle(end=end, marks=tuple(marks))
+    for section in document.sections:
+        header = section.header
+        if not header.is_linked_to_previous and is_title_complete(title_text(header._element)):
+            return OwnTitle()
+    return None
+
+
+def is_vertical_text(document: Document) -> bool:
+    return any(node.get(qn("w:val")) in VERTICAL_TEXT for node in document.element.body.xpath(".//w:sectPr/w:textDirection"))
+
+
+def section_text_width(sect_pr) -> int:
+    """這個區段裡一欄有多寬（twips）。"""
+    size, margin = sect_pr.find(qn("w:pgSz")), sect_pr.find(qn("w:pgMar"))
+    if size is None or margin is None:
+        return 0
+    width = int(size.get(qn("w:w")) or 0) - sum(int(float(margin.get(qn(f"w:{side}")) or 0)) for side in ("left", "right"))
+    cols = sect_pr.find(qn("w:cols"))
+    count = int(cols.get(qn("w:num")) or 1) if cols is not None else 1
+    space = int(cols.get(qn("w:space")) or 0) if cols is not None else 0
+    return max(0, (width - space * (count - 1)) // count)
+
+
+def fit_title_table(table_xml, old_width: int, new_width: int, paper_changed: bool) -> None:
+    """標題表格原樣保留；只有超出新紙張，或換了紙張大小時，才等比例調整欄寬。"""
+    columns = table_xml.xpath("./w:tblGrid/w:gridCol")
+    total = sum(int(column.get(qn("w:w")) or 0) for column in columns)
+    if not total or not old_width or not new_width:
+        return
+    if total > new_width * 1.01:
+        target = new_width
+    elif paper_changed and total >= old_width * 0.85:
+        target = min(new_width, round(new_width * total / old_width))
+    else:
+        return
+    ratio = target / total
+    for node in columns:
+        node.set(qn("w:w"), str(int(int(node.get(qn("w:w")) or 0) * ratio)))
+    for node in table_xml.xpath("./w:tblPr/w:tblW | ./w:tr/w:tc/w:tcPr/w:tcW"):
+        if node.get(qn("w:type")) == "dxa":
+            node.set(qn("w:w"), str(int(float(node.get(qn("w:w")) or 0) * ratio)))
+
+
+def governing_section(elements: list, index: int, document: Document):
+    """第 index 個元素屬於哪一個區段的版面設定。"""
+    for element in elements[max(0, index):]:
+        found = find_all(element, "./w:pPr/w:sectPr")
+        if found:
+            return found[0]
+    return document.element.body.sectPr
+
+
+def fit_title_region(document: Document, title: OwnTitle, old_widths: dict[int, tuple[int, int]], page_width: int) -> None:
+    elements = body_elements(document)
+    for index, (old_width, old_page) in old_widths.items():
+        new_width = section_text_width(governing_section(elements, index, document))
+        fit_title_table(elements[index], old_width, new_width, abs(old_page - page_width) > 200)
+
+
+def title_table_widths(document: Document, title: OwnTitle | None) -> dict[int, tuple[int, int]]:
+    """改版面之前先記下標題表格所在區段的欄寬與紙張寬度。"""
+    if not title:
+        return {}
+    elements = body_elements(document)
+    widths = {}
+    for index in range(title.end):
+        if elements[index].tag != qn("w:tbl"):
+            continue
+        sect_pr = governing_section(elements, index, document)
+        size = sect_pr.find(qn("w:pgSz"))
+        widths[index] = (section_text_width(sect_pr), int(size.get(qn("w:w")) or 0) if size is not None else 0)
+    return widths
+
+
+def plan_header(mode: str | None, document: Document, preserved: bool) -> tuple[str, OwnTitle | None, str]:
+    """決定標題怎麼處理。回傳（kept 保留原標題／system 加系統表頭／replaced 換成系統表頭, 標題位置, 整份照原樣保留的原因）。"""
+    mode = mode if mode in HEADER_MODES else "auto"
+    title = find_own_title(document)
+    if mode == "system":
+        header = "replaced" if title and title.marks else "system"
+    elif mode == "keep" or title or (preserved and has_own_title(document)):
+        header = "kept"
+    else:
+        header = "system"
+    reason = ""
+    if preserved:
+        reason = "objects"
+    elif header == "kept" and is_vertical_text(document):
+        reason = "vertical"
+    elif header == "kept" and (title is None or title.embedded):
+        reason = "title"
+    return header, title, reason
+
+
+def remove_own_title(document: Document, title: OwnTitle) -> None:
+    elements = body_elements(document)
+    for index in title.marks:
+        elements[index].getparent().remove(elements[index])
+
+
 # 卷末常用一長串空行把「寫完請檢查」推到頁底；老師電腦的 Word 只要比伺服器多排幾行，這句就單獨掉到多出來的一頁。
 CLOSING_NOTE_PATTERN = r"(寫完|檢查|作答結束|試題結束|試題完)"
 CLOSING_BLANK_LINES = 6
@@ -1573,12 +1803,20 @@ def trim_closing_blank_lines(document: Document) -> int:
     return len(surplus)
 
 
-def build_preserved_docx(source: Path, output: Path, profile: ExamProfile, form: dict) -> None:
-    """沿用原檔內容與排版，只套用紙張大小、邊界、欄距與中文字型。"""
+def build_preserved_docx(
+    source: Path, output: Path, profile: ExamProfile, form: dict, header: str = "system", title: OwnTitle | None = None,
+) -> None:
+    """沿用原檔內容與排版，只套用紙張大小、邊界、欄距與中文字型；標題區的字型也維持原樣。"""
     document = Document(str(source))
+    kept_title = title if header == "kept" else None
+    old_widths = title_table_widths(document, kept_title)
     for section in document.sections:
-        section.page_width = Twips(profile.width)
-        section.page_height = Twips(profile.height)
+        # 直書橫放的考卷（國語科常見）要維持橫放，轉成直放會整份擠壞。
+        landscape = section.page_width > section.page_height and section._sectPr.xpath(
+            "./w:textDirection[@w:val='tbRl' or @w:val='tbRlV' or @w:val='tbV']"
+        )
+        section.page_width = Twips(profile.height if landscape else profile.width)
+        section.page_height = Twips(profile.width if landscape else profile.height)
         section.top_margin = Twips(profile.margins["top"])
         section.right_margin = Twips(profile.margins["right"])
         section.bottom_margin = Twips(profile.margins["bottom"])
@@ -1588,10 +1826,17 @@ def build_preserved_docx(source: Path, output: Path, profile: ExamProfile, form:
             if int(cols.get(qn("w:num")) or 1) > 1:
                 cols.set(qn("w:num"), str(profile.columns))
                 cols.set(qn("w:space"), str(profile.column_space))
-    for fonts in document.element.body.xpath(".//w:rFonts[@w:eastAsia]"):
-        fonts.set(qn("w:eastAsia"), profile.font)
+    title_end = kept_title.end if kept_title else 0
+    for element in body_elements(document)[title_end:]:
+        for fonts in element.iter(qn("w:rFonts")):
+            if fonts.get(qn("w:eastAsia")):
+                fonts.set(qn("w:eastAsia"), profile.font)
+    if old_widths and not is_vertical_text(document):
+        fit_title_region(document, kept_title, old_widths, profile.width)
     trim_closing_blank_lines(document)
-    if not has_own_title(document):
+    if header == "replaced" and title:
+        remove_own_title(document, title)
+    if header != "kept":
         body = document.element.body
         before = len(body)
         add_exam_header(document, profile, form)
@@ -1601,20 +1846,73 @@ def build_preserved_docx(source: Path, output: Path, profile: ExamProfile, form:
     document.save(str(output))
 
 
+def build_titled_docx(source: Path, output: Path, profile: ExamProfile, blocks: list[dict], title: OwnTitle, compact_level: int = 0) -> None:
+    """標題區照原檔保留（橫跨整頁），後面的題目重新套用固定格式與分欄。"""
+    document = Document(str(source))
+    old_widths = title_table_widths(document, title)
+    elements = body_elements(document)
+    region = elements[:title.end]
+    title_sect = governing_section(elements, title.end - 1, document) if region else None
+    own_section = any(find_all(element, "./w:pPr/w:sectPr") for element in region)
+    title_cols = title_sect.find(qn("w:cols")) if title_sect is not None else None
+    single_column = title_cols is None or int(title_cols.get(qn("w:num")) or 1) <= 1
+    title_sect = deepcopy(title_sect) if title_sect is not None else None
+    for element in elements[title.end:]:
+        element.getparent().remove(element)
+    if region and not own_section and single_column and profile.columns > 1:
+        # 標題原本橫跨整頁：替它單獨開一個單欄區段，題目才從下方開始分兩欄。
+        holder = region[-1]
+        if holder.tag != qn("w:p"):
+            spacer = Paragraph(OxmlElement("w:p"), document)
+            holder.addnext(spacer._p)
+            spacer.paragraph_format.space_before = spacer.paragraph_format.space_after = Pt(0)
+            spacer.paragraph_format.line_spacing_rule = WD_LINE_SPACING.EXACTLY
+            spacer.paragraph_format.line_spacing = Pt(4)
+            holder = spacer._p
+        section_columns(title_sect).set(qn("w:num"), "1")
+        holder.get_or_add_pPr().append(title_sect)
+        own_section = True
+    for section in document.sections[:-1]:
+        columns = int(section_columns(section._sectPr).get(qn("w:num")) or 1)
+        set_section(profile, document, section)
+        set_columns(section._sectPr, columns, profile.column_space, columns > 1 and profile.column_separator)
+    body_section = document.sections[-1]
+    set_section(profile, document, body_section)
+    if own_section:
+        body_section.start_type = WD_SECTION.CONTINUOUS
+        for grid in body_section._sectPr.xpath("./w:docGrid[@w:type]"):
+            del grid.attrib[qn("w:type")]  # 題目用固定行高，不跟著原檔的格線對齊
+    fit_title_region(document, title, old_widths, profile.width)
+    if blocks:
+        add_body(document, profile, blocks, compact_level)
+    else:
+        document.add_paragraph()
+    add_document_guards(document)
+    document.save(str(output))
+
+
 def build_exam_docx(source: Path, output: Path, profile: ExamProfile, form: dict, compact_level: int = 0, base_profile: ExamProfile | None = None) -> dict:
     source_for_read = prepare_source(source)
     blocks = iter_docx_blocks(source_for_read)
-    preserved = has_finished_layout(Document(str(source_for_read)))
-    document = Document()
-    set_document_defaults(document, profile)
-    set_section(profile, document)
-    add_exam_header(document, profile, form)
-    add_body(document, profile, blocks, compact_level)
-    add_document_guards(document)
-    if preserved:
-        build_preserved_docx(source_for_read, output, profile, form)
+    source_document = Document(str(source_for_read))
+    preserved = has_finished_layout(source_document)
+    header, title, preserve_reason = plan_header(form.get("header_mode"), source_document, preserved)
+    if preserve_reason:
+        build_preserved_docx(source_for_read, output, profile, form, header, title)
+    elif header == "kept" and title:
+        blocks = [block for block in blocks if block["index"] >= title.end]
+        build_titled_docx(source_for_read, output, profile, blocks, title, compact_level)
     else:
+        if header == "replaced" and title:
+            blocks = [block for block in blocks if block["index"] not in title.marks]
+        document = Document()
+        set_document_defaults(document, profile)
+        set_section(profile, document)
+        add_exam_header(document, profile, form)
+        add_body(document, profile, blocks, compact_level)
+        add_document_guards(document)
         document.save(str(output))
+    preserved = bool(preserve_reason)
     stats = {
         "paragraphs": sum(1 for b in blocks if b["type"] == "paragraph"),
         "tables": sum(1 for b in blocks if b["type"] == "table"),
@@ -1623,9 +1921,11 @@ def build_exam_docx(source: Path, output: Path, profile: ExamProfile, form: dict
         "textboxes": sum(1 for b in blocks if b.get("has_textbox")),
         "objects": sum(1 for b in blocks if b.get("has_object")),
         "diagnostics": analyze_layout_risks(blocks, profile),
+        "header": header,
     }
     if preserved:
         stats["preserved"] = True
+        stats["preserve_reason"] = preserve_reason
         stats["diagnostics"] = []
     stats["adjustments"] = build_adjustment_summary(base_profile or profile, profile, stats, compact_level)
     return stats
@@ -1896,6 +2196,7 @@ def convert():
     reset_lo_timer()
     usage = {
         "profile": profile_key,
+        "header_mode": request.form.get("header_mode") if request.form.get("header_mode") in HEADER_MODES else None,
         "target_pages": target_pages,
         "ext": Path(file.filename).suffix.lower(),
         "in_kb": round(upload_path.stat().st_size / 1024),
@@ -1958,7 +2259,8 @@ def convert():
         out_kb=out_kb, pdf_kb=pdf_kb, inline=bool(inline), warnings=len(result["warnings"]),
         pdf_error=result["pdf_error"],
         paragraphs=stats.get("paragraphs"), tables=stats.get("tables"), formulas=stats.get("formulas"),
-        textboxes=stats.get("textboxes"), objects=stats.get("objects"), **usage,
+        textboxes=stats.get("textboxes"), objects=stats.get("objects"),
+        header=stats.get("header"), preserve_reason=stats.get("preserve_reason"), **usage,
     )
     return jsonify(payload)
 
@@ -2188,7 +2490,7 @@ def client_error():
     if page_state:
         timing.append(f"畫面：{page_state}")
     if online is not None:
-        timing.append("網路：" + ("手機顯示有連線" if online else "手機顯示離線"))
+        timing.append("網路：" + ("裝置顯示有連線" if online else "裝置顯示離線"))
     if timing:
         lines.append("⏳ " + "｜".join(timing))
     if "內建瀏覽器" in ua_text:

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-Hant" data-app-version="2026.12.27-3">
+<html lang="zh-Hant" data-app-version="2026.12.28-1">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -115,7 +115,7 @@
   <meta name="twitter:title" content="考卷格式自動校正系統｜Word 試卷排版、B4 雙欄與 PDF 頁數檢查｜阿凱老師">
   <meta name="twitter:description" content="阿凱老師的考卷格式自動校正系統可將 Word 試卷套用 A3、B4 或 A4 版面，整理表頭、欄距與題號縮排，檢查 PDF 頁數，並提供 DOCX 和 PDF 下載">
   <meta name="twitter:image" content="https://cagoooo.github.io/exam-format-app/static/assets/og-exam-format.png?v=20260706-og1">
-  <link rel="stylesheet" href="static/styles.css?v=2026.12.27-3">
+  <link rel="stylesheet" href="static/styles.css?v=2026.12.28-1">
   <script>
     window.EXAM_FORMAT_API_BASE = "https://exam-format-api-142975838924.asia-east1.run.app";
   </script>
@@ -156,6 +156,14 @@
           "acceptedAnswer": {
             "@type": "Answer",
             "text": "上傳 .doc 或 .docx，選「B4 橫式雙欄」或「B4 直式雙欄」，填好表頭與目標頁數，按「校正並輸出 Word」，再開啟 PDF 檢查分欄位置"
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "學校規定標題格式固定，轉換後會不會被換掉？",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "不會，「考卷標題」預設為自動判斷，原檔開頭已有校名、考試名稱或姓名座號欄時，會照原樣保留標題，只整理下方題目的版面，也可以直接選「保留我的標題」，或選「改用系統表頭」由系統重新製作"
           }
         },
         {
@@ -249,6 +257,27 @@
         </section>
 
         <section class="panel fields-panel">
+          <fieldset class="header-mode">
+            <legend>考卷標題（表頭）</legend>
+            <div class="header-mode-options">
+              <label class="profile-card">
+                <input type="radio" name="header_mode" value="auto" checked>
+                <span>自動判斷（推薦）</span>
+                <small>原檔已有標題就照原樣保留，沒有才加上系統表頭</small>
+              </label>
+              <label class="profile-card">
+                <input type="radio" name="header_mode" value="keep">
+                <span>保留我的標題</span>
+                <small>學校規定固定格式時選這個，不會換成系統表頭</small>
+              </label>
+              <label class="profile-card">
+                <input type="radio" name="header_mode" value="system">
+                <span>改用系統表頭</span>
+                <small>拿掉原檔的標題，用下方欄位重新製作</small>
+              </label>
+            </div>
+            <p class="header-mode-note">已選擇保留標題，下方校名、科別等欄位不會印在考卷上，只有「目標頁數」有作用</p>
+          </fieldset>
           <div class="field-row wide">
             <label>學校</label>
             <input name="school" value="桃園市龍潭區石門國民小學">
@@ -281,7 +310,7 @@
             <label>時間</label>
             <input name="duration" placeholder="40 分鐘">
           </div>
-          <div class="field-row">
+          <div class="field-row pages-row">
             <label>目標頁數</label>
             <input name="target_pages" value="2" inputmode="numeric">
           </div>
@@ -315,7 +344,7 @@
       <div class="rule-list">
         <p class="privacy-note">🔒 考卷只用於這次轉換：轉換完成後，伺服器上的原始檔與結果會立即刪除（超過 24MB 的大檔最多保留 30 分鐘供下載），不會長期保存。</p>
         <h3>固定規則</h3>
-        <p>A3/B4/A4 頁面尺寸、欄數、欄距、頁邊距、表頭、中文字型、段落行距與題號縮排會重新套用；轉換後會同步檢查 PDF 頁數。</p>
+        <p>A3/B4/A4 頁面尺寸、欄數、欄距、頁邊距、中文字型、段落行距與題號縮排會重新套用，原檔的標題預設照原樣保留；轉換後會同步檢查 PDF 頁數。</p>
       </div>
     </aside>
     <section id="faq" class="exam-guide" aria-labelledby="guide-title">
@@ -324,6 +353,7 @@
       <p>七種版型可選，A3、B4、A4 各有橫式與直式雙欄，另有 B4 直式單欄</p>
       <div class="guide-questions">
         <details open><summary>Word 考卷怎麼排成 B4 雙欄？</summary><p>上傳 .doc 或 .docx，選「B4 橫式雙欄」或「B4 直式雙欄」，填好表頭與目標頁數，按「校正並輸出 Word」，再開啟 PDF 檢查分欄位置</p></details>
+        <details><summary>學校規定標題格式固定，轉換後會不會被換掉？</summary><p>不會，「考卷標題」預設為自動判斷，原檔開頭已有校名、考試名稱或姓名座號欄時，會照原樣保留標題，只整理下方題目的版面，也可以直接選「保留我的標題」，或選「改用系統表頭」由系統重新製作</p></details>
         <details><summary>數學考卷有寬表格，該選哪一種版面？</summary><p>可以先試「B4 直式單欄」，讓表格有較寬的空間，印前逐頁核對公式、圖片與作答空間，尤其要留意跨頁的題組</p></details>
         <details><summary>目標設兩頁，第三頁只多出幾行怎麼辦？</summary><p>先在原始 Word 刪除多餘空行，檢查表格列高和圖片大小，再重新轉換，若會擠壓作答空間，可採用系統建議的頁數</p></details>
         <details><summary>可以上傳 PDF 或自動校對答案嗎？</summary><p>線上版只接受 Word 檔，PDF 是輸出格式，工具處理版面和頁數，題意、題號順序、配分和答案仍由命題老師確認</p></details>
@@ -350,11 +380,11 @@
     <div class="footer-bottom">
       <p class="site-credit">Made with <span class="site-credit__heart" aria-label="愛心">❤️</span> by
         <a href="https://cagoooo.github.io/Akai/" target="_blank" rel="noopener noreferrer" title="阿凱老師教育科技創新專區" class="site-credit__author">阿凱老師</a><span class="footer-school"><span class="footer-dot" aria-hidden="true">・</span>桃園市龍潭區石門國民小學</span></p>
-      <p class="version-tag">v2026.12.27-3</p>
+      <p class="version-tag">v2026.12.28-1</p>
     </div>
   </footer>
-  <script src="static/feedback.js?v=2026.12.27-3"></script>
-  <script src="static/app.js?v=2026.12.27-3"></script>
+  <script src="static/feedback.js?v=2026.12.28-1"></script>
+  <script src="static/app.js?v=2026.12.28-1"></script>
   <script src="static/sw-update.js?v=2026.12.08-1"></script>
 </body>
 </html>

@@ -24,7 +24,8 @@ const API_BASE = (window.EXAM_FORMAT_API_BASE || "").replace(/\/$/, "");
 const REQUEST_TIMEOUT_MS = 240000;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const STORAGE_KEY = "examFormat.fields.v1";
-const REMEMBERED_FIELDS = ["school", "exam_name", "subject", "teacher", "grade", "class_name", "duration", "target_pages", "profile"];
+const REMEMBERED_FIELDS = ["school", "exam_name", "subject", "teacher", "grade", "class_name", "duration", "target_pages", "profile", "header_mode"];
+const RADIO_FIELDS = ["profile", "header_mode"];
 
 let pageGallery = document.querySelector("#pageGallery");
 if (!pageGallery && pdfPreview) {
@@ -43,6 +44,16 @@ if (!pageFix && pageBadge) {
   pageFix.className = "page-fix";
   pageFix.hidden = true;
   pageBadge.insertAdjacentElement("afterend", pageFix);
+}
+
+// 檔案在選好之後被改過或移走時，在狀態下方給「重新選擇」與「用選檔時的內容繼續」兩個按鈕。
+let fileChoice = document.querySelector("#fileChoice");
+if (!fileChoice && statusBox) {
+  fileChoice = document.createElement("div");
+  fileChoice.id = "fileChoice";
+  fileChoice.className = "page-fix";
+  fileChoice.hidden = true;
+  statusBox.insertAdjacentElement("afterend", fileChoice);
 }
 
 let objectUrls = [];
@@ -85,8 +96,9 @@ function conversionStatus(json) {
   }
   const pageText = json.pdf_pages ? `，PDF ${json.pdf_pages} 頁` : "";
   const compactText = json.compact_level ? `，已套用第 ${json.compact_level} 級壓縮` : "";
+  const titleText = stats?.header === "kept" ? "已保留您原本的標題。" : "";
   if (!hasStats) return { message: `已收到 Word 與 PDF，但伺服器未提供完整統計資料，請檢查檔案內容。${formatExpiry(json.expires_in_seconds)}`, mode: "warn" };
-  return { message: `轉換完成：段落 ${stats.paragraphs}、表格 ${stats.tables}${pageText}${compactText}。${formatExpiry(json.expires_in_seconds)}`, mode: "ok" };
+  return { message: `轉換完成：段落 ${stats.paragraphs}、表格 ${stats.tables}${pageText}${compactText}。${titleText}${formatExpiry(json.expires_in_seconds)}`, mode: "ok" };
 }
 
 function setBusy(isBusy) {
@@ -117,32 +129,115 @@ function currentFormData() {
 
 const FILE_UNREADABLE_MESSAGE = "讀不到剛剛選的檔案，所以還沒有上傳。請再選一次檔案（選好之後又在 Word 存過檔，也要重新選）；若仍失敗，請先把 Word 檔下載到這台手機或電腦，再從「下載」資料夾選取。";
 
-// 手機從雲端硬碟、LINE 等處選的檔案，之後可能讀不到（權限失效或內容被改過），直接上傳會瞬間失敗，
-// 看起來像連不上伺服器。所以上傳前先把整份讀進記憶體，讀不到就明講要重新選檔。
+const FILE_MISSING_MESSAGE = "找不到剛剛選的檔案，可能改了檔名、換了資料夾或已刪除，所以還沒有上傳。請重新選擇檔案。";
+
+// 瀏覽器規定：選好檔案後，只要檔案又被存過（例如回 Word 改一下再存檔），原本選的那一份就不准再讀。
+// 1. 電腦版 Chrome／Edge 有「檔案把手」，每次按下按鈕都重新讀硬碟上最新的內容，不用重選。
+// 2. 其他瀏覽器在選檔當下先留一份在記憶體，之後讀不到時讓老師決定要重選，還是用選檔時的內容。
+let pickedHandle = null;
+let pickedCopy = null;
+let selectionId = 0;
+let newerSave = false;
+
+async function readWholeFile(file) {
+  const content = await file.arrayBuffer();
+  if (content.byteLength !== file.size) throw new Error(`size mismatch ${content.byteLength}/${file.size}`);
+  return new File([content], file.name, { type: file.type, lastModified: file.lastModified });
+}
+
+async function readLatestFile() {
+  if (!pickedHandle) return readWholeFile(fileInput.files[0]);
+  let lastError;
+  // Word 存檔的那一瞬間會暫時讀不到或是空的，隔一下再試。
+  for (const delay of [0, 400, 1200]) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    try {
+      const file = await readWholeFile(await pickedHandle.getFile());
+      if (file.size) return file;
+      lastError = new Error("empty file");
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+function unreadableError(error, elapsedMs) {
+  const wrapped = new Error(error.name === "NotFoundError" ? FILE_MISSING_MESSAGE : FILE_UNREADABLE_MESSAGE);
+  wrapped.kind = "file";
+  wrapped.raw = `${error.name || "Error"}: ${error.message || ""}`.slice(0, 200);
+  wrapped.elapsedMs = elapsedMs;
+  wrapped.online = navigator.onLine;
+  return wrapped;
+}
+
+// 上傳前先把整份讀進記憶體；讀不到就明講是檔案的問題，不要看起來像連不上伺服器。
 async function readUploadData() {
   const data = currentFormData();
-  const file = fileInput.files[0];
   const startedAt = Date.now();
+  newerSave = false;
   try {
-    const content = await file.arrayBuffer();
-    if (content.byteLength !== file.size) throw new Error(`size mismatch ${content.byteLength}/${file.size}`);
-    data.set("file", new File([content], file.name, { type: file.type }));
+    const file = await readLatestFile();
+    newerSave = Boolean(pickedHandle && pickedCopy && pickedCopy.file.lastModified !== file.lastModified);
+    data.set("file", file);
   } catch (error) {
-    const wrapped = new Error(FILE_UNREADABLE_MESSAGE);
-    wrapped.kind = "file";
-    wrapped.raw = `${error.name || "Error"}: ${error.message || ""}`.slice(0, 200);
-    wrapped.elapsedMs = Date.now() - startedAt;
-    wrapped.online = navigator.onLine;
-    throw wrapped;
+    throw unreadableError(error, Date.now() - startedAt);
   }
   return data;
 }
 
+async function keepCopy(file) {
+  const id = selectionId;
+  try {
+    const copy = await readWholeFile(file);
+    if (id === selectionId) pickedCopy = { file: copy, at: new Date() };
+  } catch (error) {
+    // 選檔當下就讀不到：立刻請老師重選，不要等到按下轉換才發現。
+    if (id === selectionId && !busy) showUnreadable(unreadableError(error, 0), "select");
+  }
+}
+
 // 清掉讀不到的檔案，老師再選同一個檔案時瀏覽器才會重新讀取。
-function forgetUnreadableFile(error) {
-  if (error.kind !== "file") return;
+function forgetUnreadableFile() {
   fileInput.value = "";
+  pickedHandle = null;
   fileLabel.textContent = "請重新選擇考卷 Word 檔";
+}
+
+function hideFileChoice() {
+  if (!fileChoice) return;
+  fileChoice.hidden = true;
+  fileChoice.innerHTML = "";
+}
+
+function showUnreadable(error, action, retry) {
+  setStatus(`${error.message}${HELP_HINT}`, "error");
+  reportFailure(action, { error });
+  forgetUnreadableFile();
+  hideFileChoice();
+  if (!fileChoice || !retry || !pickedCopy) return;
+  const copy = pickedCopy;
+  const time = copy.at.toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const note = document.createElement("p");
+  note.textContent = `選好檔案之後有在 Word 改過、存過檔，請按「重新選擇檔案」；沒有改過的話，可以直接用 ${time} 選檔時的內容繼續。`;
+  const again = document.createElement("button");
+  again.type = "button";
+  again.className = "primary";
+  again.textContent = "重新選擇檔案";
+  again.addEventListener("click", () => fileInput.click());
+  const useCopy = document.createElement("button");
+  useCopy.type = "button";
+  useCopy.className = "secondary";
+  useCopy.textContent = `用 ${time} 選檔時的內容繼續`;
+  useCopy.addEventListener("click", () => {
+    if (busy) return;
+    setInputFile(copy.file);
+    fileLabel.textContent = copy.file.name;
+    hideFileChoice();
+    retry();
+  });
+  fileChoice.append(note, again, useCopy);
+  fileChoice.hidden = false;
 }
 
 async function fetchWithTimeout(url, options = {}) {
@@ -304,8 +399,8 @@ function restoreFields() {
   }
   REMEMBERED_FIELDS.forEach((name) => {
     if (!(name in saved)) return;
-    if (name === "profile") {
-      const radio = form.querySelector(`input[name="profile"][value="${CSS.escape(saved.profile)}"]`);
+    if (RADIO_FIELDS.includes(name)) {
+      const radio = form.querySelector(`input[name="${name}"][value="${CSS.escape(saved[name])}"]`);
       if (radio) radio.checked = true;
       return;
     }
@@ -316,9 +411,9 @@ function restoreFields() {
 function saveFields() {
   const data = {};
   REMEMBERED_FIELDS.forEach((name) => {
-    if (name === "profile") {
-      const checked = form.querySelector('input[name="profile"]:checked');
-      if (checked) data.profile = checked.value;
+    if (RADIO_FIELDS.includes(name)) {
+      const checked = form.querySelector(`input[name="${name}"]:checked`);
+      if (checked) data[name] = checked.value;
       return;
     }
     if (form[name]) data[name] = form[name].value;
@@ -363,18 +458,81 @@ function warmUpServer() {
 
 function onFileSelected() {
   const file = fileInput.files[0];
+  selectionId += 1;
+  pickedCopy = null;
   fileLabel.textContent = file ? file.name : "拖曳或選擇考卷 Word 檔";
   resetResult();
   const problem = file ? validateFile(file) : "";
   if (problem) {
     setStatus(problem, "error");
   } else {
-    if (file) warmUpServer();
+    if (file) {
+      warmUpServer();
+      keepCopy(file);
+    }
     setStatus(file ? "已選擇檔案，可以分析或直接轉換" : "尚未選擇檔案");
   }
 }
 
-fileInput.addEventListener("change", onFileSelected);
+fileInput.addEventListener("change", () => {
+  pickedHandle = null;
+  onFileSelected();
+});
+
+// 電腦版 Chrome／Edge 改用新式選檔視窗：拿得到檔案把手，之後在 Word 再存檔也不用重選。
+// 手機與其他瀏覽器照舊用原本的選檔視窗。
+const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+  || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const PICKER_OPTIONS = {
+  id: "exam-word",
+  types: [{
+    description: "Word 考卷",
+    accept: {
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"],
+      "application/msword": [".doc"],
+    },
+  }],
+};
+let canPickHandle = typeof window.showOpenFilePicker === "function" && !IS_MOBILE;
+let picking = false;
+
+function setInputFile(file) {
+  const transfer = new DataTransfer();
+  transfer.items.add(file);
+  fileInput.files = transfer.files;
+}
+
+fileInput.addEventListener("click", async (event) => {
+  if (!canPickHandle) return;
+  event.preventDefault();
+  if (picking) return;
+  picking = true;
+  let handle = null;
+  try {
+    [handle] = await window.showOpenFilePicker(PICKER_OPTIONS);
+  } catch (error) {
+    if (error.name !== "AbortError") {
+      // 學校電腦的管理設定可能擋掉新式選檔視窗，退回原本的方式。
+      canPickHandle = false;
+      fileInput.click();
+    }
+  } finally {
+    picking = false;
+  }
+  if (!handle) return;
+  try {
+    setInputFile(await handle.getFile());
+    pickedHandle = handle;
+    onFileSelected();
+  } catch (error) {
+    showUnreadable(unreadableError(error, 0), "select");
+  }
+});
+
+// 重新整理網頁後，瀏覽器會自動帶回剛剛選的檔案，畫面也要跟著顯示，不能還寫「尚未選擇檔案」。
+window.addEventListener("pageshow", () => {
+  if (fileInput.files[0] && selectionId === 0) onFileSelected();
+});
 
 // 避免檔案拖到框外時，瀏覽器直接把 Word 檔打開或下載。
 ["dragover", "drop"].forEach((type) => {
@@ -398,10 +556,14 @@ if (dropzone) {
     dropzone.classList.remove("dragging");
     const file = event.dataTransfer?.files?.[0];
     if (!file || busy) return;
-    const transfer = new DataTransfer();
-    transfer.items.add(file);
-    fileInput.files = transfer.files;
+    const handleRequest = canPickHandle ? event.dataTransfer.items?.[0]?.getAsFileSystemHandle?.() : null;
+    setInputFile(file);
+    pickedHandle = null;
     onFileSelected();
+    const id = selectionId;
+    Promise.resolve(handleRequest).then((handle) => {
+      if (handle?.kind === "file" && id === selectionId) pickedHandle = handle;
+    }).catch(() => {});
   });
 }
 
@@ -417,6 +579,7 @@ analyzeBtn.addEventListener("click", async () => {
   preview.innerHTML = "";
   report.innerHTML = "";
   report.hidden = true;
+  hideFileChoice();
   setBusy(true);
   let stop = startProgress("正在分析原始檔內容…", "通常 1～5 秒");
   let res, json;
@@ -429,9 +592,12 @@ analyzeBtn.addEventListener("click", async () => {
   } catch (error) {
     stop();
     setBusy(false);
+    if (error.kind === "file") {
+      showUnreadable(error, "analyze", () => analyzeBtn.click());
+      return;
+    }
     setStatus(`${error.message || "分析失敗。"}${HELP_HINT}`, "error");
     reportFailure("analyze", { error });
-    forgetUnreadableFile(error);
     return;
   }
   stop();
@@ -473,9 +639,12 @@ form.addEventListener("submit", async (event) => {
   } catch (error) {
     stop();
     setBusy(false);
+    if (error.kind === "file") {
+      showUnreadable(error, "convert", submitForm);
+      return;
+    }
     setStatus(`${error.message || "轉換失敗。"}${HELP_HINT}`, "error");
     reportFailure("convert", { error });
-    forgetUnreadableFile(error);
     return;
   }
   stop();
@@ -489,7 +658,7 @@ form.addEventListener("submit", async (event) => {
   lastJobId = json.job_id || "";
   const targetPages = Number(form.target_pages.value || 0);
   const { message, mode } = conversionStatus(json);
-  setStatus(message, mode);
+  setStatus(`${message}${newerSave ? "這次用的是您剛剛在 Word 存好的最新內容。" : ""}`, mode);
   if (mode === "error") {
     reportFailure("convert", { res, json, message });
     return;
@@ -545,6 +714,9 @@ clearBtn.addEventListener("click", async () => {
   if (busy) return;
   const jobId = lastJobId;
   fileInput.value = "";
+  selectionId += 1;
+  pickedHandle = null;
+  pickedCopy = null;
   fileLabel.textContent = "拖曳或選擇考卷 Word 檔";
   resetResult();
   lastJobId = "";
@@ -629,6 +801,10 @@ function pageOverflowHint({ targetPages, minPages, lastPageFill, preserved, tabl
   return `💡 想維持 ${goalText}：系統已壓到最小字級，建議回 Word 精簡題量、拿掉多餘空行${extra}${biggerOption ? `，也可以試試${biggerOption}` : ""}。`;
 }
 
+function submitForm() {
+  form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event("submit", { cancelable: true }));
+}
+
 function showPageFix(minPages, lastPageFill, options = {}) {
   if (!pageFix) return;
   pageFix.innerHTML = "";
@@ -652,13 +828,14 @@ function showPageFix(minPages, lastPageFill, options = {}) {
   button.addEventListener("click", () => {
     if (busy) return;
     form.target_pages.value = String(minPages);
-    form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event("submit", { cancelable: true }));
+    submitForm();
   });
   pageFix.append(note, tip, button);
   pageFix.hidden = false;
 }
 
 function resetResult(options = {}) {
+  hideFileChoice();
   if (pageFix) {
     pageFix.hidden = true;
     pageFix.innerHTML = "";

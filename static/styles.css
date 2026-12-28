@@ -32,6 +32,7 @@ input {
 .app-shell {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-rows: auto 1fr;
   gap: 18px;
   max-width: 1280px;
   margin: 0 auto;
@@ -197,6 +198,50 @@ h3 {
   gap: 12px;
 }
 
+.header-mode {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.header-mode legend {
+  padding: 0 0 8px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.header-mode-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.header-mode .profile-card {
+  align-content: start;
+  min-height: 0;
+}
+
+/* 只有選「保留我的標題」時，才說明下方欄位這次不會用到並調淡 */
+.header-mode-note {
+  display: none;
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--accent);
+  background: #f4fbf6;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.fields-panel:has(input[value="keep"]:checked) .header-mode-note {
+  display: block;
+}
+
+.fields-panel:has(input[value="keep"]:checked) .field-row:not(.pages-row) {
+  opacity: 0.55;
+}
+
 .field-row {
   display: grid;
   gap: 6px;
@@ -255,7 +300,10 @@ input[type="text"],
   background: #fff;
 }
 
+/* 右欄獨立貫穿上下兩列，捲動時才不會蓋住左邊下方的常見問題 */
 .status-panel {
+  grid-column: 2;
+  grid-row: 1 / span 2;
   position: sticky;
   top: 20px;
   align-self: start;
@@ -516,7 +564,13 @@ button:disabled {
     grid-template-columns: 1fr;
   }
 
+  .app-shell {
+    grid-template-rows: none;
+  }
+
   .status-panel {
+    grid-column: 1;
+    grid-row: auto;
     position: static;
   }
 
@@ -538,7 +592,8 @@ button:disabled {
     font-size: 23px;
   }
 
-  .profile-grid {
+  .profile-grid,
+  .header-mode-options {
     grid-template-columns: 1fr;
   }
 
@@ -953,7 +1008,8 @@ button:disabled {
 }
 
 .exam-guide {
-  grid-column: 1 / -1;
+  grid-column: 1;
+  align-self: start;
   min-width: 0;
   background: var(--paper);
   border: 1px solid var(--line);

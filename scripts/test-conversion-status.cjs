@@ -10,7 +10,7 @@ const end = source.indexOf('clearBtn.addEventListener(', start);
 assert.ok(start >= 0 && end > start);
 const inline = { name: 'synthetic.docx', data: 'UEsDBA==' };
 const pdf = { name: 'synthetic.pdf', data: 'JVBERg==' };
-async function submit(json, ok = true) {
+async function submit(json, ok = true, newerSave = false) {
   let handler, state, reports = 0, stopped = false, reads = 0, recovered = 0;
   const links = [];
   const context = {
@@ -23,7 +23,7 @@ async function submit(json, ok = true) {
     readJsonResponse: async () => (Array.isArray(json) ? json[Math.min(reads++, json.length - 1)] : json),
     window: {ExamFeedback: {reportRecovered: () => { recovered++; }}}, describeResponse: () => '', setStatus: (message, mode) => { state = {message, mode}; },
     HELP_HINT: '', showDetails: () => {}, reportFailure: () => { reports++; },
-    forgetUnreadableFile: () => {}, lastJobId: '',
+    showUnreadable: () => {}, submitForm: () => {}, newerSave, lastJobId: '',
     downloadLink: {removeAttribute() {}, hidden: true}, pdfLink: {removeAttribute() {}, hidden: true},
     pdfPreview: {}, pageBadge: {}, report: {}, assetUrl: x => x,
     setBlobLink: (link, file) => { link.hidden = false; links.push(file.name); }, showPageGallery: () => {},
@@ -38,6 +38,12 @@ test('ordinary success exposes both outputs and stops progress', async () => {
   const r = await submit({ok:true, stats, files:{docx:inline,pdf}, pdf_pages:1});
   assert.equal(r.state.mode, 'ok'); assert.match(r.state.message, /段落 2、表格 0/);
   assert.deepEqual(r.links, ['synthetic.docx','synthetic.pdf']); assert.equal(r.stopped, true);
+});
+test('kept title and a newer Word save are mentioned to the teacher', async () => {
+  const r = await submit({ok:true, stats:{...stats, header:'kept'}, files:{docx:inline,pdf}, pdf_pages:1}, true, true);
+  assert.match(r.state.message, /已保留您原本的標題/); assert.match(r.state.message, /最新內容/);
+  const plain = await submit({ok:true, stats:{...stats, header:'system'}, files:{docx:inline,pdf}, pdf_pages:1});
+  assert.doesNotMatch(plain.state.message, /標題|最新內容/);
 });
 test('missing stats retains valid downloads with warning', async () => {
   for (const result of [{files:{docx:inline,pdf}}, {download:'/download/test.docx',pdf:'/download/test.pdf'}]) {
