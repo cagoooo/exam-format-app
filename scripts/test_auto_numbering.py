@@ -214,6 +214,18 @@ class AutoNumberingTest(unittest.TestCase):
                 made = next(p for p in self.convert(document).paragraphs if p.text == "甲題")
                 self.assertEqual(indent_of(made._p), {"left": left, "hanging": "480"})
 
+    def test_number_never_sticks_out_of_the_column(self):
+        """舊版 .doc 經 LibreOffice 轉手後縮排會變成 0，題號就凸出左邊界，甚至壓到隔壁欄。"""
+        for level, hanging, left in ((0, "480", "480"), (1, "480", "960"), (0, "1080", "1080")):
+            with self.subTest(level=level, hanging=hanging):
+                document = self.exam(False)
+                add_list(document, OUTLINE, 63)
+                paragraph = number(document.add_paragraph("甲題"), 63, level)
+                paragraph._p.pPr.append(parse_xml(
+                    f'<w:ind {nsdecls("w")} w:hanging="{hanging}" w:startChars="0" w:start="0" w:endChars="0" w:end="0"/>'))
+                made = next(p for p in self.convert(document).paragraphs if p.text == "甲題")
+                self.assertEqual(indent_of(made._p), {"left": left, "hanging": hanging})
+
     def test_copied_paragraph_drops_a_style_the_new_document_lacks(self):
         document = self.exam(False)
         document.styles.add_style("原檔樣式", 1)

@@ -841,13 +841,25 @@ def effective_indent(nodes: list) -> dict:
             length = next((name for name in lengths if node.get(qn(name)) is not None), None)
             char = next((name for name in chars if node.get(qn(name)) is not None), None)
             if length:
-                indent[length] = node.get(qn(length))
+                indent[length.replace("start", "left")] = node.get(qn(length))
                 break
             if char and node.get(qn(char)) != "0" and not cancelled:
-                indent[char] = node.get(qn(char))
+                indent[char.replace("start", "left")] = node.get(qn(char))
                 break
             cancelled = cancelled or bool(char)
     return indent
+
+
+def twips(value: str | None) -> int:
+    return int(value) if re.fullmatch(r"-?\d+", value or "") else 0
+
+
+def keep_number_inside(indent: dict, own_level: dict) -> dict:
+    """題號不可以凸出欄位左邊（雙欄時會壓到隔壁欄）；凸出去時改回編號設定原本的縮排。"""
+    hanging = twips(indent.get("w:hanging"))
+    if "w:leftChars" in indent or twips(indent.get("w:left")) >= hanging:
+        return indent
+    return {**indent, "w:left": str(max(hanging, twips(own_level.get("w:left"))))}
 
 
 class Numbering:
@@ -916,9 +928,10 @@ class Numbering:
         level = by_style or level or "0"
         if level not in levels:
             return None
-        indents += levels[level].findall(f"{qn('w:pPr')}/{qn('w:ind')}")
+        own_level = levels[level].findall(f"{qn('w:pPr')}/{qn('w:ind')}")
+        indent = keep_number_inside(effective_indent(indents + own_level), effective_indent(own_level))
         mark = own.find(qn("w:rPr")) if own is not None else None
-        return ParagraphNumber(num_id, level, effective_indent(indents), sample_label(levels[level]), is_on(mark, "w:b"))
+        return ParagraphNumber(num_id, level, indent, sample_label(levels[level]), is_on(mark, "w:b"))
 
 
 def write_number(paragraph_xml, number: ParagraphNumber | None) -> None:
