@@ -54,6 +54,11 @@ test("with a file handle, a later Word save is picked up without choosing again"
   const data = await context.readUploadData();
   assert.equal(await data.get("file").text(), "new content");
   assert.equal(context.isNewer(), true);
+  // 同一份剛存好的檔案再按一次轉換（例如改版面），不該重複提示「剛剛在 Word 存好」，且備份已更新到新版。
+  const second = await context.readUploadData();
+  assert.equal(await second.get("file").text(), "new content");
+  assert.equal(context.isNewer(), false);
+  assert.equal(context.getCopy().file.lastModified, 2);
 });
 
 test("a save in progress is retried, not reported", async () => {

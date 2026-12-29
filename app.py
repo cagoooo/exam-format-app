@@ -1801,13 +1801,19 @@ def build_adjustment_summary(base_profile: ExamProfile, profile: ExamProfile, st
     return summary
 
 
-def page_overflow_advice(profile: ExamProfile, pdf_pages: int, target_pages: int, page_fit: dict | None) -> list[str]:
+def page_overflow_advice(profile: ExamProfile, pdf_pages: int, target_pages: int, page_fit: dict | None, compact_level: int = 1) -> list[str]:
     fill = (page_fit or {}).get("last_page_fill")
     fill_text = f"，最後一頁約用了 {round(fill * 10)} 成" if fill is not None else ""
-    lines = [f"目標頁數：已用最大壓縮仍放不進 {target_pages} 頁，最少需要 {pdf_pages} 頁{fill_text}"]
+    if compact_level <= 0:
+        lines = [
+            f"目標頁數：已嘗試最大壓縮仍放不進 {target_pages} 頁（最少需要 {pdf_pages} 頁{fill_text}），因壓縮也無法再減少頁數，已保留原本較好讀的標準字級與邊界，不用重轉就能直接下載"
+        ]
+    else:
+        lines = [f"目標頁數：已用最大壓縮仍放不進 {target_pages} 頁，最少需要 {pdf_pages} 頁{fill_text}"]
     if fill is not None and fill <= 0.3 and pdf_pages == target_pages + 1:
         lines.append("建議：最後一頁只多一點點，刪掉一兩題或縮小一張圖，就可能放進目標頁數")
-    lines.append(f"建議：把目標頁數改成 {pdf_pages} 頁，系統會用最少的壓縮排成 {pdf_pages} 頁、字比較大")
+    if compact_level > 0:
+        lines.append(f"建議：把目標頁數改成 {pdf_pages} 頁，系統會用最少的壓縮排成 {pdf_pages} 頁、字比較大")
     if profile.key.startswith("a4"):
         lines.append("建議：改用 B4 版面，同樣內容需要的頁數通常比較少")
     elif profile.key.startswith("b4"):
@@ -1832,7 +1838,7 @@ def build_report(profile: ExamProfile, stats: dict, pdf_pages: int | None, targe
         elif pdf_pages <= target_pages:
             report.append(f"目標頁數：已符合 {target_pages} 頁以內")
         else:
-            report.extend(page_overflow_advice(profile, pdf_pages, target_pages, page_fit))
+            report.extend(page_overflow_advice(profile, pdf_pages, target_pages, page_fit, compact_level))
     if compact_level:
         report.append(f"自動壓縮：已套用第 {compact_level} 級壓縮")
     adjustments = stats.get("adjustments") or []
@@ -2293,6 +2299,9 @@ def build_page_candidate(source: Path, output: Path, profile: ExamProfile, form:
 
 
 def page_levels_to_try(first: dict, target_pages: int) -> list[int]:
+    # 原樣保留考卷只縮頁邊距與欄距，先試最重的第 3 級，放不進就立刻停，不再白跑第 1、2 級。
+    if first["stats"].get("preserved"):
+        return list(range(MAX_COMPACT_LEVEL, 0, -1))
     fill = estimate_last_page_fill(first["pdf"]) if first["pdf"] else None
     overflow = (first["pdf_pages"] - target_pages - 1) + (fill if fill is not None else 1.0)
     if overflow <= SMALL_OVERFLOW_PAGES:
@@ -2303,6 +2312,14 @@ def page_levels_to_try(first: dict, target_pages: int) -> list[int]:
 def choose_page_candidate(source: Path, output: Path, profile: ExamProfile, form: dict, target_pages: int | None) -> tuple[dict, list[dict]]:
     def fits(candidate: dict) -> bool:
         return candidate["pdf_pages"] is not None and candidate["pdf_pages"] <= target_pages
+
+    def best_unfit() -> dict:
+        # 都放不進目標時，選頁數最少的一份；頁數一樣就回傳壓縮最輕（優先第 0 級）的一份，不白白壓扁邊界與字級。
+        return min(
+            (c for c in tried if c["pdf_pages"] is not None),
+            key=lambda c: (c["pdf_pages"], c["level"]),
+            default=tried[-1],
+        )
 
     first = build_page_candidate(source, output, profile, form, 0)
     tried = [first]
@@ -2316,7 +2333,7 @@ def choose_page_candidate(source: Path, output: Path, profile: ExamProfile, form
             tried.append(candidate)
             if fits(candidate) or candidate["pdf_pages"] is None:
                 return candidate, tried
-        return tried[-1], tried
+        return best_unfit(), tried
     # 由重到輕：第 3 級放不下就停；放得下再往輕的試，選「還放得下」裡壓縮最少的。
     best = None
     for level in order:
@@ -2327,7 +2344,7 @@ def choose_page_candidate(source: Path, output: Path, profile: ExamProfile, form
         if not fits(candidate):
             break
         best = candidate
-    return best or tried[-1], tried
+    return best or best_unfit(), tried
 
 
 def build_with_page_check(source: Path, output: Path, profile: ExamProfile, form: dict, target_pages: int | None = None) -> dict:
@@ -2417,10 +2434,39 @@ def analyze():
     try:
         read_path = prepare_source(upload_path)
         blocks = iter_docx_blocks(read_path)
+        source_document = Document(str(read_path))
+        preserved = has_finished_layout(source_document)
+        header_mode = request.form.get("header_mode") if request.form.get("header_mode") in HEADER_MODES else "auto"
+        header, _title, preserve_reason = plan_header(header_mode, source_document, preserved)
         preview = preview_blocks(blocks)
         profile_key = request.form.get("profile", "b4-horizontal")
         profile = PROFILES.get(profile_key, PROFILES["b4-horizontal"])
-        diagnostics = analyze_layout_risks(blocks, profile)
+        diagnostics = [] if preserve_reason else analyze_layout_risks(blocks, profile)
+        numbered = (
+            sum(1 for b in blocks if b.get("number") and b["number"].sample)
+            + sum(len(b["xml"].xpath(".//w:numPr[w:numId/@w:val != '0']")) for b in blocks if b["type"] == "table")
+        )
+        formulas = sum(1 for b in blocks if b.get("has_formula"))
+        ruby = sum(1 for b in blocks if b.get("has_ruby"))
+        summary = []
+        if header == "kept":
+            if header_mode == "keep":
+                summary.append("原檔標題：已選「保留我的標題」，轉換時會照原樣保留（下方系統表頭欄位不用填）。")
+            else:
+                summary.append("原檔標題：偵測到原檔已有標題，轉換時會照原樣保留（下方系統表頭欄位不用填）。")
+        elif header == "replaced":
+            summary.append("原檔標題：已選「改用系統表頭」，轉換時會替換掉原檔開頭的標題。")
+        else:
+            summary.append("原檔標題：原檔未偵測到標題，轉換時會自動加上系統表頭（可展開下方「系統表頭欄位」填寫）。")
+        if preserve_reason:
+            reason_text = PRESERVE_REASONS.get(preserve_reason, PRESERVE_REASONS["objects"])
+            summary.append(f"排版模式：{reason_text}，轉換時會保留原本排版與作答空間，只套用紙張大小、頁邊距、欄距與中文字型。")
+        else:
+            summary.append("排版模式：純文字或一般表格考卷，轉換時會完整重套字型、行距、題號縮排與分欄。")
+        if numbered:
+            summary.append(f"自動編號：偵測到 {numbered} 段 Word 自動編號，轉換後會保留自動編號。")
+        if formulas or ruby:
+            summary.append(f"特殊內容：偵測到公式 {formulas} 段、注音 ruby {ruby} 段，轉換後會保留。")
         log_usage("analyze", ok=True, source_kind=_LO_TIMER.source_kind, blocks=len(blocks), elapsed=round(time.time() - started, 2),
                   lo_seconds=round(_LO_TIMER.seconds, 2), **usage)
         return jsonify(
@@ -2430,6 +2476,9 @@ def analyze():
                 "expires_in_seconds": JOB_TTL_SECONDS,
                 "filename": file.filename,
                 "blocks": len(blocks),
+                "header": header,
+                "preserve_reason": preserve_reason or None,
+                "summary": summary,
                 "preview": preview,
                 "diagnostics": diagnostics,
             }
@@ -2861,6 +2910,7 @@ def build_daily_summary(day, fetch=fetch_log_entries) -> list[str]:
     requests_ = []
     usage = []
     warmups = []
+    client_error_events = []
     for entry in entries:
         http = entry.get("httpRequest")
         if http:
@@ -2879,6 +2929,8 @@ def build_daily_summary(day, fetch=fetch_log_entries) -> list[str]:
             payload = entry["jsonPayload"]
             if payload.get("event") == "warmup":
                 warmups.append(payload)
+            elif payload.get("from_site") and payload.get("event") == "client_error":
+                client_error_events.append(payload)
             elif payload.get("from_site") and payload.get("event") in ("analyze", "convert"):
                 usage.append({**payload, "_time": parse_log_time(entry.get("timestamp", "")).astimezone(TAIPEI_TZ)})
 
@@ -2888,7 +2940,13 @@ def build_daily_summary(day, fetch=fetch_log_entries) -> list[str]:
     analyzes = [r for r in teacher if r["path"] == "/api/analyze"]
     convert_ok = [r for r in converts if r["status"] == 200]
     feedback = sum(1 for r in teacher if r["path"] == "/api/feedback" and r["status"] == 200)
-    client_errors = sum(1 for r in teacher if r["path"] == "/api/client-error" and r["status"] == 200)
+    http_client_errors = sum(1 for r in teacher if r["path"] == "/api/client-error" and r["status"] == 200)
+    if client_error_events:
+        recovered_errors = sum(1 for e in client_error_events if e.get("recovered"))
+        client_errors = sum(1 for e in client_error_events if not e.get("recovered"))
+    else:
+        recovered_errors = 0
+        client_errors = http_client_errors
     ips = {r["ip"] for r in teacher if r["path"] in ("/api/convert", "/api/analyze") and r["ip"]}
 
     lines = [
@@ -2943,7 +3001,8 @@ def build_daily_summary(day, fetch=fetch_log_entries) -> list[str]:
         if converts and len(convert_usage) < len(converts):
             lines.append(f"ℹ️ 詳細統計涵蓋 {len(convert_usage)}/{len(converts)} 次轉檔（統計紀錄 2026-12-01 17:36 起才開始）。")
 
-    lines.append(f"🛡️ 被擋下的呼叫 {blocked} 次｜💬 老師回報 {feedback} 則｜⚠️ 網頁錯誤回報 {client_errors} 則")
+    recovered_text = f"（另有自動重試救回 {recovered_errors} 次）" if recovered_errors else ""
+    lines.append(f"🛡️ 被擋下的呼叫 {blocked} 次｜💬 老師回報 {feedback} 則｜⚠️ 網頁錯誤回報 {client_errors} 則{recovered_text}")
     per_day = Counter(parse_log_time(e.get("timestamp", "")).astimezone(TAIPEI_TZ).date() for e in history_entries
                       if str((e.get("httpRequest") or {}).get("referer", "")).startswith(SITE_ORIGIN + "/"))
     per_day[day] = len(convert_ok)

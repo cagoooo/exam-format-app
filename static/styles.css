@@ -194,11 +194,12 @@ h3 {
 
 .fields-panel {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
+  grid-template-columns: 1fr;
+  gap: 14px;
 }
 
-.header-mode {
+.header-mode,
+.pages-section {
   grid-column: 1 / -1;
   min-width: 0;
   margin: 0;
@@ -206,7 +207,8 @@ h3 {
   border: 0;
 }
 
-.header-mode legend {
+.header-mode legend,
+.pages-section legend {
   padding: 0 0 8px;
   font-size: 15px;
   font-weight: 700;
@@ -223,7 +225,7 @@ h3 {
   min-height: 0;
 }
 
-/* 只有選「保留我的標題」時，才說明下方欄位這次不會用到並調淡 */
+/* 依所選標題模式顯示簡短提示，並讓系統表頭欄位在保留標題時視覺退居次要 */
 .header-mode-note {
   display: none;
   margin: 10px 0 0;
@@ -234,12 +236,102 @@ h3 {
   line-height: 1.55;
 }
 
-.fields-panel:has(input[value="keep"]:checked) .header-mode-note {
+.fields-panel:has(input[value="auto"]:checked) .header-mode-note--auto {
   display: block;
 }
 
-.fields-panel:has(input[value="keep"]:checked) .field-row:not(.pages-row) {
-  opacity: 0.55;
+.fields-panel:has(input[value="keep"]:checked) .header-mode-note--keep {
+  display: block;
+}
+
+.fields-panel:has(input[value="keep"]:checked) .system-header-details {
+  opacity: 0.6;
+}
+
+.system-header-details {
+  border: 1px solid var(--line);
+  background: #f8faf8;
+}
+
+.system-header-summary {
+  padding: 11px 14px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--accent-strong);
+  cursor: pointer;
+}
+
+.header-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px;
+  border-top: 1px solid var(--line);
+  background: #fff;
+}
+
+.pages-section {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.pages-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.pages-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pages-chip {
+  min-height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.pages-chip:hover {
+  border-color: var(--accent);
+}
+
+.pages-chip[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  background: #f4fbf6;
+  color: var(--accent-strong);
+}
+
+.pages-custom {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.pages-custom input {
+  width: 78px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: #fff;
+  text-align: center;
+}
+
+.pages-hint {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.55;
 }
 
 .field-row {
@@ -350,6 +442,17 @@ input[type="text"],
   line-height: 1.45;
 }
 
+.stale-notice {
+  padding: 10px 12px;
+  border: 1px solid var(--warn);
+  background: #fff8eb;
+  color: var(--warn);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+.stale-notice[hidden],
 .download[hidden] {
   display: none;
 }
@@ -560,7 +663,8 @@ button:disabled {
 @media (max-width: 980px) {
   .app-shell,
   .upload-panel,
-  .fields-panel {
+  .fields-panel,
+  .header-fields-grid {
     grid-template-columns: 1fr;
   }
 

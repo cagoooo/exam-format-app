@@ -20,6 +20,9 @@ const report = document.querySelector("#report");
 const analyzeBtn = document.querySelector("#analyzeBtn");
 const convertBtn = document.querySelector("#convertBtn");
 const clearBtn = document.querySelector("#clearBtn");
+const systemHeaderDetails = document.querySelector("#systemHeaderDetails");
+const staleNotice = document.querySelector("#staleNotice");
+const pageChips = [...document.querySelectorAll(".pages-chip")];
 const API_BASE = (window.EXAM_FORMAT_API_BASE || "").replace(/\/$/, "");
 const REQUEST_TIMEOUT_MS = 240000;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -59,6 +62,62 @@ if (!fileChoice && statusBox) {
 let objectUrls = [];
 let lastJobId = "";
 let busy = false;
+let lastConvertedSnapshot = null;
+
+function scrollToStatusIfNeeded() {
+  const target = statusBox?.closest?.(".status-panel") || statusBox;
+  if (!target || typeof target.scrollIntoView !== "function") return;
+  const rect = typeof target.getBoundingClientRect === "function" ? target.getBoundingClientRect() : null;
+  const viewH = window.innerHeight || document.documentElement?.clientHeight || 0;
+  if (rect && viewH > 0 && rect.top >= 0 && rect.top < viewH * 0.65) return;
+  target.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function currentSettingsSnapshot() {
+  const profileInput = form.querySelector?.('input[name="profile"]:checked');
+  const headerInput = form.querySelector?.('input[name="header_mode"]:checked');
+  const profile = profileInput?.value || "";
+  const profileLabel = profileInput?.closest?.("label")?.querySelector?.("span")?.textContent || profile || "原設定";
+  const headerMode = headerInput?.value || "auto";
+  const targetPages = String(form.target_pages?.value || "").trim();
+  const key = `${profile}|${headerMode}|${targetPages}`;
+  const pagesLabel = targetPages ? `目標 ${targetPages} 頁` : "不限頁數";
+  return { key, label: `${profileLabel}（${pagesLabel}）` };
+}
+
+function updateStaleNotice() {
+  if (!staleNotice) return;
+  if (busy || !lastConvertedSnapshot || downloadLink.hidden) {
+    staleNotice.hidden = true;
+    staleNotice.textContent = "";
+    return;
+  }
+  const now = currentSettingsSnapshot();
+  if (now.key !== lastConvertedSnapshot.key) {
+    staleNotice.textContent = `⚠️ 您已更改版面、標題或頁數設定，下方仍是剛剛「${lastConvertedSnapshot.label}」的檔案，請再按一次「校正並輸出 Word」更新！`;
+    staleNotice.hidden = false;
+  } else {
+    staleNotice.hidden = true;
+    staleNotice.textContent = "";
+  }
+}
+
+function syncPagePresets() {
+  const value = String(form.target_pages?.value || "").trim();
+  pageChips.forEach((chip) => {
+    chip.setAttribute("aria-pressed", chip.dataset.pages === value ? "true" : "false");
+  });
+}
+
+function syncHeaderDetails(explicitChange = false) {
+  if (!systemHeaderDetails) return;
+  const mode = form.querySelector?.('input[name="header_mode"]:checked')?.value || "auto";
+  if (mode === "system") {
+    systemHeaderDetails.open = true;
+  } else if (explicitChange && mode === "keep") {
+    systemHeaderDetails.open = false;
+  }
+}
 
 function apiUrl(path) {
   if (!API_BASE) return path;
@@ -179,6 +238,10 @@ async function readUploadData() {
   try {
     const file = await readLatestFile();
     newerSave = Boolean(pickedHandle && pickedCopy && pickedCopy.file.lastModified !== file.lastModified);
+    // 讀到 Word 新存好的內容時同步更新備份，避免下次換版面又重複提示，也確保備份不是舊檔。
+    if (pickedHandle && (!pickedCopy || newerSave)) {
+      pickedCopy = { file, at: new Date() };
+    }
     data.set("file", file);
   } catch (error) {
     throw unreadableError(error, Date.now() - startedAt);
@@ -212,6 +275,7 @@ function hideFileChoice() {
 
 function showUnreadable(error, action, retry) {
   setStatus(`${error.message}${HELP_HINT}`, "error");
+  if (typeof scrollToStatusIfNeeded === "function") scrollToStatusIfNeeded();
   reportFailure(action, { error });
   forgetUnreadableFile();
   hideFileChoice();
@@ -426,11 +490,30 @@ function saveFields() {
 }
 
 restoreFields();
+syncPagePresets();
+syncHeaderDetails(false);
+pageChips.forEach((chip) => {
+  chip.addEventListener("click", () => {
+    if (form.target_pages) form.target_pages.value = chip.dataset.pages || "";
+    syncPagePresets();
+    saveFields();
+    updateStaleNotice();
+  });
+});
 form.addEventListener("input", (event) => {
-  if (event.target !== fileInput) saveFields();
+  if (event.target !== fileInput) {
+    if (event.target === form.target_pages) syncPagePresets();
+    saveFields();
+    updateStaleNotice();
+  }
 });
 form.addEventListener("change", (event) => {
-  if (event.target !== fileInput) saveFields();
+  if (event.target !== fileInput) {
+    if (event.target.name === "header_mode") syncHeaderDetails(true);
+    if (event.target === form.target_pages) syncPagePresets();
+    saveFields();
+    updateStaleNotice();
+  }
 });
 
 // ---------- 選檔與拖曳 ----------
@@ -574,6 +657,7 @@ analyzeBtn.addEventListener("click", async () => {
   const problem = validateFile(fileInput.files[0]);
   if (problem) {
     setStatus(problem, "error");
+    scrollToStatusIfNeeded();
     return;
   }
   preview.innerHTML = "";
@@ -582,6 +666,7 @@ analyzeBtn.addEventListener("click", async () => {
   hideFileChoice();
   setBusy(true);
   let stop = startProgress("正在分析原始檔內容…", "通常 1～5 秒");
+  scrollToStatusIfNeeded();
   let res, json;
   try {
     const body = await readUploadData();
@@ -610,9 +695,15 @@ analyzeBtn.addEventListener("click", async () => {
   }
   setStatus(`分析完成：共讀到 ${json.blocks} 個內容區塊。`, "ok");
   preview.innerHTML = (json.preview || []).map((line) => `<p>${escapeHtml(line)}</p>`).join("");
+  const reportItems = [];
+  if (json.summary?.length) {
+    reportItems.push("轉換前預告：", ...json.summary.map((item) => `- ${item}`));
+  }
   if (json.diagnostics?.length) {
-    const items = ["超頁診斷：", ...json.diagnostics.map((item) => `- ${item}`)];
-    report.innerHTML = items.map((item) => `<p>${escapeHtml(item)}</p>`).join("");
+    reportItems.push("超頁診斷：", ...json.diagnostics.map((item) => `- ${item}`));
+  }
+  if (reportItems.length) {
+    report.innerHTML = reportItems.map((item) => `<p>${escapeHtml(item)}</p>`).join("");
     report.hidden = false;
   }
 });
@@ -623,12 +714,14 @@ form.addEventListener("submit", async (event) => {
   const problem = validateFile(fileInput.files[0]);
   if (problem) {
     setStatus(problem, "error");
+    if (typeof scrollToStatusIfNeeded === "function") scrollToStatusIfNeeded();
     return;
   }
   saveFields();
   resetResult({ keepPreview: true });
   setBusy(true);
   let stop = startProgress("正在套用固定格式並產生 Word 與 PDF…", "通常 5～30 秒，請勿關閉頁面");
+  if (typeof scrollToStatusIfNeeded === "function") scrollToStatusIfNeeded();
   let res, json;
   try {
     const body = await readUploadData();
@@ -683,12 +776,19 @@ form.addEventListener("submit", async (event) => {
       pdfPreview.hidden = false;
     }
   }
+  if (typeof currentSettingsSnapshot === "function") {
+    lastConvertedSnapshot = currentSettingsSnapshot();
+    if (typeof updateStaleNotice === "function") updateStaleNotice();
+  }
   if (mode === "ok" && json.pdf_pages) {
     const over = targetPages > 0 && json.pdf_pages > targetPages;
     const minPages = json.page_fit?.min_pages;
+    const compactLevel = Number(json.compact_level || 0);
     pageBadge.textContent = over
       ? minPages
-        ? `PDF 共 ${json.pdf_pages} 頁：已用最大壓縮，仍放不進 ${targetPages} 頁`
+        ? compactLevel === 0
+          ? `PDF 共 ${json.pdf_pages} 頁：無法壓進 ${targetPages} 頁，已保留標準好讀版面`
+          : `PDF 共 ${json.pdf_pages} 頁：已用最大壓縮，仍放不進 ${targetPages} 頁`
         : `PDF 共 ${json.pdf_pages} 頁，超過目標 ${targetPages} 頁，請看下方超頁診斷`
       : `PDF 共 ${json.pdf_pages} 頁${targetPages > 0 ? `，符合目標 ${targetPages} 頁` : ""}`;
     pageBadge.className = over ? "page-badge warn" : "page-badge ok";
@@ -698,6 +798,8 @@ form.addEventListener("submit", async (event) => {
       showPageFix(minPages, json.page_fit.last_page_fill, {
         targetPages,
         preserved: Boolean(json.stats?.preserved),
+        preserveReason: json.stats?.preserve_reason || "",
+        compactLevel,
         tables: Number(json.stats?.tables || 0),
         profile,
       });
@@ -776,7 +878,7 @@ function showPageGallery(pages) {
   pageGallery.hidden = false;
 }
 
-function pageOverflowHint({ targetPages, minPages, lastPageFill, preserved, tables, profile } = {}) {
+function pageOverflowHint({ targetPages, minPages, lastPageFill, preserved, preserveReason, tables, profile } = {}) {
   const goal = Number(targetPages || 0);
   const goalText = goal > 0 ? `${goal} 頁` : "目標頁數";
   const barelyOver = goal > 0 && minPages === goal + 1 && typeof lastPageFill === "number" && lastPageFill <= 0.35;
@@ -788,6 +890,18 @@ function pageOverflowHint({ targetPages, minPages, lastPageFill, preserved, tabl
         ? "改選 A3 版面"
         : "";
   if (preserved) {
+    if (preserveReason === "vertical") {
+      if (barelyOver) {
+        return `💡 想維持 ${goalText}：最後一頁只多出一點點；這是直書考卷，系統保留原本字級與版面方向，回 Word 拿掉多餘空行、稍微縮短作答空白，或把行距調緊一點，就有機會收進 ${goalText}。`;
+      }
+      return `💡 想維持 ${goalText}：這是直書考卷，系統保留原本字級與版面方向；可回 Word 刪掉多餘空行、略調字級或行距${biggerOption ? `，也可以試試${biggerOption}` : ""}。`;
+    }
+    if (preserveReason === "title") {
+      if (barelyOver) {
+        return `💡 想維持 ${goalText}：最後一頁只多出一點點；因原檔標題和題目連在一起，系統保留原本字級與排版，回 Word 拿掉多餘空行，或在上方「考卷標題」試試「改用系統表頭」，就有機會收進 ${goalText}。`;
+      }
+      return `💡 想維持 ${goalText}：因原檔標題和題目連在一起，系統保留原本字級與排版；可回 Word 刪掉多餘空行或略調行距，或在上方「考卷標題」改選「改用系統表頭」讓系統重新排版${biggerOption ? `，也可以試試${biggerOption}` : ""}。`;
+    }
     if (barelyOver) {
       return `💡 想維持 ${goalText}：最後一頁只多出一點點；因考卷含圖片或公式，系統保留原本字級與圖片大小，回 Word 稍微縮小圖片高度、拿掉多餘空行，或把行距調緊 1pt，就有機會收進 ${goalText}。`;
     }
@@ -810,7 +924,10 @@ function showPageFix(minPages, lastPageFill, options = {}) {
   pageFix.innerHTML = "";
   const note = document.createElement("p");
   const fillText = typeof lastPageFill === "number" ? `，最後一頁約用了 ${Math.round(lastPageFill * 10)} 成` : "";
-  note.textContent = `這份考卷最少需要 ${minPages} 頁${fillText}。改成 ${minPages} 頁會用最少的壓縮，字比較大、比較好讀。`;
+  const alreadyComfortable = options.compactLevel === 0;
+  note.textContent = alreadyComfortable
+    ? `這份考卷最少需要 ${minPages} 頁${fillText}。壓縮也無法再減少頁數，系統已直接保留原本好讀的標準字級與邊界，不用重轉就能直接下載。`
+    : `這份考卷最少需要 ${minPages} 頁${fillText}。改成 ${minPages} 頁會用最少的壓縮，字比較大、比較好讀。`;
   const tip = document.createElement("p");
   tip.className = "page-fix-tip";
   tip.textContent = pageOverflowHint({
@@ -818,24 +935,35 @@ function showPageFix(minPages, lastPageFill, options = {}) {
     minPages,
     lastPageFill,
     preserved: options.preserved,
+    preserveReason: options.preserveReason,
     tables: options.tables,
     profile: options.profile,
   });
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "secondary";
-  button.textContent = `改成 ${minPages} 頁重新轉換`;
-  button.addEventListener("click", () => {
-    if (busy) return;
-    form.target_pages.value = String(minPages);
-    submitForm();
-  });
-  pageFix.append(note, tip, button);
+  if (alreadyComfortable) {
+    pageFix.append(note, tip);
+  } else {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent = `改成 ${minPages} 頁重新轉換`;
+    button.addEventListener("click", () => {
+      if (busy) return;
+      form.target_pages.value = String(minPages);
+      if (typeof syncPagePresets === "function") syncPagePresets();
+      submitForm();
+    });
+    pageFix.append(note, tip, button);
+  }
   pageFix.hidden = false;
 }
 
 function resetResult(options = {}) {
   hideFileChoice();
+  lastConvertedSnapshot = null;
+  if (staleNotice) {
+    staleNotice.hidden = true;
+    staleNotice.textContent = "";
+  }
   if (pageFix) {
     pageFix.hidden = true;
     pageFix.innerHTML = "";

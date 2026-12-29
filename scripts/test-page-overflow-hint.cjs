@@ -103,3 +103,27 @@ test('showPageFix renders note, tailored tip, and working retry button', () => {
   assert.equal(h.targetValue(), '3');
   assert.equal(h.wasSubmitted(), true);
 });
+
+test('vertical preserved exam does not falsely mention images or formulas', () => {
+  const { pageOverflowHint } = loadPageFixHelpers();
+  const tip = pageOverflowHint({ targetPages: 2, minPages: 3, lastPageFill: 0.2, preserved: true, preserveReason: 'vertical', tables: 0, profile: 'a3-horizontal' });
+  assert.match(tip, /直書考卷/);
+  assert.doesNotMatch(tip, /圖片或公式|圖片高度/);
+});
+
+test('title-embedded preserved exam suggests system header instead of image shrinking', () => {
+  const { pageOverflowHint } = loadPageFixHelpers();
+  const tip = pageOverflowHint({ targetPages: 3, minPages: 4, lastPageFill: 0.6, preserved: true, preserveReason: 'title', tables: 0, profile: 'a4-horizontal' });
+  assert.match(tip, /標題和題目連在一起/);
+  assert.match(tip, /改用系統表頭/);
+  assert.doesNotMatch(tip, /圖片或公式|圖片高度/);
+});
+
+test('showPageFix omits redundant reconvert button when compactLevel is already 0', () => {
+  const h = loadPageFixHelpers();
+  h.showPageFix(7, 0.4, { targetPages: 2, preserved: true, preserveReason: 'objects', compactLevel: 0, tables: 0, profile: 'a4-horizontal' });
+  assert.equal(h.pageFix.hidden, false);
+  assert.equal(h.children.length, 2);
+  assert.match(h.children[0].textContent, /不用重轉/);
+  assert.equal(h.children[1].className, 'page-fix-tip');
+});
