@@ -328,6 +328,15 @@ class WindowSummaryTests(unittest.TestCase):
         self.run_window()
         self.assertEqual(exam.build_daily_summary(day, fetch=self.logs), before)
 
+    def test_daily_dry_run_never_sends(self):
+        with patch.object(exam, "summary_caller_ok", return_value=True), \
+                patch.object(exam, "build_daily_summary", return_value=["內容"]), exam.app.test_client() as client:
+            for body, query, sends in (({"dry_run": True}, "", 0), ({"dry_run": "true"}, "", 0), ({"dry_run": 1}, "", 0),
+                                       ({}, "?dry_run=true", 0), ({"dry_run": False}, "", 1), ({"dry_run": "false"}, "", 1), ({}, "", 1)):
+                self.sent.clear()
+                res = client.post(f"/tasks/daily-summary{query}", json=body)
+                self.assertEqual((res.status_code, res.get_json()["sent"], len(self.sent)), (200, bool(sends), sends), (body, query))
+
     def test_log_line_is_written_in_one_piece(self):
         # 本文和換行分兩次寫，兩件同時完成時會黏成一行，Cloud Logging 就認不出來（2026-12-28 實際發生）。
         writes = []

@@ -3067,6 +3067,11 @@ def summary_caller_ok() -> bool:
     )
 
 
+def is_dry_run(value) -> bool:
+    """JSON 的 true、字串 "true"／"1"、數字 1 都算試跑（只看內容、不發送）。"""
+    return str(value).strip().lower() in ("1", "true")
+
+
 @app.post("/tasks/daily-summary")
 def daily_summary_task():
     if not summary_caller_ok():
@@ -3077,7 +3082,7 @@ def daily_summary_task():
         day = datetime.strptime(raw_date, "%Y-%m-%d").date() if raw_date else (datetime.now(TAIPEI_TZ) - timedelta(days=1)).date()
     except ValueError:
         return error_response("date 格式要是 YYYY-MM-DD。", 400, "INVALID_DATE")
-    dry_run = str(data.get("dry_run") or request.args.get("dry_run") or "") in ("1", "true")
+    dry_run = is_dry_run(data.get("dry_run") or request.args.get("dry_run"))
     try:
         lines = build_daily_summary(day)
     except Exception as exc:
@@ -3371,7 +3376,7 @@ def window_summary_task():
             return error_response("window 要是 29 天內、已結束 5 分鐘以上的三小時起點，例如 2026-12-30T03。", 400, "INVALID_WINDOW")
     else:
         start = latest_closed_window(_scheduled_time(now))
-    body, status = run_window_summary(start, now, dry_run=str(data.get("dry_run")).lower() in ("1", "true"))
+    body, status = run_window_summary(start, now, dry_run=is_dry_run(data.get("dry_run")))
     return jsonify(body), status
 
 
