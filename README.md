@@ -111,6 +111,16 @@ gcloud scheduler jobs create http exam-format-window-summary --location=asia-eas
 
 回退：`gcloud scheduler jobs pause exam-format-window-summary`（或 delete）即停止發送，不影響每日摘要與即時告警。
 
+#### 巡檢代理的日誌存取（2026-12-30 決定）
+
+**結論：雲端巡檢代理（DOT）只讀 Google Chat 的三小時摘要，不開放 Google Cloud 日誌或 CLI 登入。** 首則摘要（`EXAM3H-20261230-06`）已由 DOT 讀取，回報的數字與後端紀錄一致。
+
+- **原因**：DOT 目前沒有可驗證、專屬的機器身分，無法使用無金鑰的身分聯邦；改用帳號登入或金鑰檔，憑證會長期留在代管環境。摘要已足夠核對後端成果。
+- **分工**：DOT 發現異常時回報識別碼，由維護者以授權帳號唯讀追查。需要通知的情況：正式網站的失敗、缺 PDF、無法確認或 5xx 大於 0；到該時段第 30 分仍是 `QUERY_FAILED` 或沒收到摘要。`NO_DATA` 屬正常情況。
+- **不可做**：在代管環境登入專案擁有者帳號、建立長期金鑰，或授予專案層級的 Logs Viewer／Editor／Owner（同一專案還有其他 App 的日誌）。
+- **重新評估的條件**：DOT 平台能提供專屬且重建後不變的機器身分（OIDC 或雲端機器身分），或摘要經常不足以判斷異常原因。
+- **屆時的方案（尚未建立，需重新核准）**：獨立 log bucket 只收 `/api/` 請求與匿名統計，遮蔽 IP、瀏覽器與錯誤原文欄位；建立專用 log view，只授予該 view 的 `roles/logging.viewAccessor` 並設定到期日。啟用前要實測其他日誌讀不到，且每日摘要不會重複計算。
+
 ### 伺服器字型（PDF 與預覽）
 
 伺服器沒有 Windows 的標楷體，轉 PDF 時原本會落到香港字形的黑體（Noto Sans CJK HK）。2026-12-01 起 Docker 建置時安裝：
