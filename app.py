@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -423,6 +424,13 @@ def reset_lo_timer() -> None:
     _LO_TIMER.source_kind = None
 
 
+# 自動化測試工具的瀏覽器標記。只用來判斷「是不是測試」，紀錄裡只留是／否，不留原始字串。
+AUTOMATED_UA = re.compile(
+    r"HeadlessChrome|Playwright|Puppeteer|Selenium|PhantomJS|python-requests|python-urllib|curl/|Wget/|PostmanRuntime|node-fetch|undici",
+    re.IGNORECASE,
+)
+
+
 def log_usage(event: str, **fields) -> None:
     """每次使用寫一行 JSON 到標準輸出，Cloud Logging 會解析成 jsonPayload。
 
@@ -431,6 +439,8 @@ def log_usage(event: str, **fields) -> None:
     record = {"severity": "INFO", "message": f"usage {event}", "event": event}
     # 從正式網站送來的才算老師使用；測試程式沒有 Referer，每日摘要會排除。
     record["from_site"] = request.headers.get("Referer", "").startswith(SITE_ORIGIN + "/")
+    if AUTOMATED_UA.search(request.headers.get("User-Agent", "")):
+        record["automated"] = True
     record.update({key: value for key, value in fields.items() if value is not None})
     print(json.dumps(record, ensure_ascii=False), flush=True)
 
@@ -2850,8 +2860,15 @@ def _metadata(path: str) -> str:
         return res.read().decode("utf-8")
 
 
-def fetch_log_entries(filter_text: str, max_pages: int = 20) -> list[dict]:
-    """用 Cloud Run 自己的服務帳戶讀 Cloud Logging（不需要另外的金鑰或套件）。"""
+class LogQueryIncomplete(RuntimeError):
+    """紀錄太多、讀到頁數上限還沒讀完；這時的數字會偏少，不能當成完整結果。"""
+
+
+def fetch_log_entries(filter_text: str, max_pages: int = 20, strict: bool = False) -> list[dict]:
+    """用 Cloud Run 自己的服務帳戶讀 Cloud Logging（不需要另外的金鑰或套件）。
+
+    strict=True 時，沒讀完會丟出 LogQueryIncomplete，而不是默默回傳部分結果。
+    """
     token = json.loads(_metadata("instance/service-accounts/default/token"))["access_token"]
     project = _metadata("project/project-id")
     entries: list[dict] = []
@@ -2872,6 +2889,8 @@ def fetch_log_entries(filter_text: str, max_pages: int = 20) -> list[dict]:
         page_token = data.get("nextPageToken")
         if not page_token:
             break
+    if strict and page_token:
+        raise LogQueryIncomplete
     return entries
 
 
@@ -3055,6 +3074,294 @@ def daily_summary_task():
         return error_response("每日摘要產生失敗。", 500, "DAILY_SUMMARY_FAILED")
     sent = False if dry_run else send_google_chat(lines)
     return jsonify({"ok": True, "date": day.isoformat(), "sent": sent, "text": "\n".join(lines)})
+
+
+# ===== 三小時匿名後端摘要（給無法登入 Cloud Console 的巡檢用；沒有排程呼叫就不會執行）=====
+#
+# 和每日摘要共用服務帳戶、授權檢查與 Google Chat webhook。輸出只由「數字、固定清單裡的代碼、修訂版本名稱」組成，
+# 不讀也不轉送 IP、檔名、錯誤原文；不在清單裡的代碼一律顯示 OTHER。
+
+WINDOW_HOURS = 3
+# 區間結束後至少等這麼久才統計：最長的請求 240 秒，加上紀錄約 1 分鐘才查得到。
+WINDOW_SETTLE = timedelta(minutes=5)
+# 統計紀錄在轉檔「做完」才寫，跨過區間尾巴的要往後多撈一點，再用「完成時間－耗時」放回開始的那一段。
+WINDOW_LATE_MARGIN = timedelta(minutes=10)
+# Cloud Logging 預設只留 30 天，太舊的區間查起來會像「沒有資料」，直接拒絕。
+WINDOW_MAX_AGE = timedelta(days=29)
+WINDOW_QUERY_RETRY_SECONDS = 2
+WINDOW_LEDGER_EVENT = "window_summary"
+WINDOW_ERROR_CODES = {
+    "ANALYZE_FAILED", "CONVERT_FAILED", "generated_docx_unreadable", "converter_timeout", "page_check_failed", "pdf_export_failed",
+}
+WINDOW_CLIENT_ERRORS = {
+    "network": "網頁連不上伺服器", "timeout": "網頁等待逾時", "server": "網頁收到異常回應", "script": "網頁程式錯誤", "file": "網頁讀不到檔案",
+}
+# 寫進送出紀錄、下一段用來比對「有沒有遲到日誌」的數字。
+WINDOW_COMPARE = {"attempts": "轉檔嘗試", "success": "成功", "failed": "失敗", "word_only": "缺 PDF", "4xx": "4xx", "5xx": "5xx"}
+_WINDOW_LOCK = threading.Lock()
+_WINDOW_SENT: set[str] = set()
+_WINDOW_FAILURE_NOTICED: set[str] = set()
+
+
+def window_id(start: datetime) -> str:
+    return f"EXAM3H-{start.astimezone(TAIPEI_TZ):%Y%m%d-%H}"
+
+
+def latest_closed_window(base: datetime) -> datetime:
+    """base 當下已經結束、紀錄也到齊的最近一個三小時區間（回傳台北時間的起點）。"""
+    settled = (base - WINDOW_SETTLE).astimezone(TAIPEI_TZ)
+    end = settled.replace(hour=settled.hour // WINDOW_HOURS * WINDOW_HOURS, minute=0, second=0, microsecond=0)
+    return end - timedelta(hours=WINDOW_HOURS)
+
+
+def _as_float(value) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def collect_window_stats(entries: list[dict], start: datetime) -> dict:
+    """把原始紀錄變成只有數字與固定代碼的統計；離開這個函式之後就沒有任何個資。"""
+    end = start + timedelta(hours=WINDOW_HOURS)
+    traffic = {
+        name: {"attempts": 0, "success": 0, "analyze": 0, "http": Counter(), "logged_ok": 0, "word_only": 0, "errors": Counter()}
+        for name in ("site", "synthetic")
+    }
+    warmup = Counter()
+    revisions = Counter()
+    blocked = 0
+    has_data = False
+    seen = set()
+    for entry in entries:
+        # Cloud Logging 以「時間＋insertId」認定重複。
+        key = (entry.get("timestamp"), entry.get("insertId"))
+        if key[1]:
+            if key in seen:
+                continue
+            seen.add(key)
+        when = parse_log_time(entry.get("timestamp", ""))
+        http = entry.get("httpRequest")
+        payload = entry.get("jsonPayload")
+        if http:
+            path = urllib.parse.urlsplit(http.get("requestUrl", "")).path
+            if http.get("requestMethod") != "POST" or not path.startswith("/api/") or not start <= when < end:
+                continue
+            has_data = True
+            revision = str(((entry.get("resource") or {}).get("labels") or {}).get("revision_name") or "")
+            if re.fullmatch(r"[a-z][a-z0-9-]{0,62}", revision):
+                revisions[revision] += 1
+            status = int(http.get("status") or 0)
+            if status == 403:
+                blocked += 1
+                continue
+            if path == "/api/warmup":
+                warmup["calls"] += 1
+                warmup["http_errors"] += status >= 400
+                continue
+            from_site = str(http.get("referer", "")).startswith(SITE_ORIGIN + "/")
+            automated = bool(AUTOMATED_UA.search(str(http.get("userAgent", ""))))
+            group = traffic["site" if from_site and not automated else "synthetic"]
+            if status >= 400:
+                group["http"][status] += 1
+            if path == "/api/convert":
+                group["attempts"] += 1
+                group["success"] += status == 200
+            elif path == "/api/analyze":
+                group["analyze"] += 1
+        elif isinstance(payload, dict):
+            event = payload.get("event")
+            if event in ("analyze", "convert"):
+                when -= timedelta(seconds=min(300.0, max(0.0, _as_float(payload.get("elapsed")))))
+            if not start <= when < end:
+                continue
+            has_data = has_data or event in ("analyze", "convert", "client_error", "warmup")
+            if event == "warmup":
+                warmup["warmed" if payload.get("warmed") else "failed" if payload.get("reason") == "failed" else "skipped"] += 1
+                continue
+            group = traffic["site" if payload.get("from_site") and not payload.get("automated") else "synthetic"]
+            if event == "client_error" and not payload.get("recovered"):
+                group["errors"][WINDOW_CLIENT_ERRORS.get(payload.get("kind"), "OTHER")] += 1
+            elif event in ("analyze", "convert") and not payload.get("ok"):
+                code = payload.get("code")
+                group["errors"][code if code in WINDOW_ERROR_CODES else "OTHER"] += 1
+            elif event == "convert":
+                group["logged_ok"] += 1
+                if payload.get("pdf_error") or _as_float(payload.get("warnings")) > 0 or payload.get("pdf_kb") is None:
+                    group["word_only"] += 1
+                    code = payload.get("pdf_error")
+                    group["errors"][code if code in WINDOW_ERROR_CODES else "OTHER"] += 1
+    for group in traffic.values():
+        group["failed"] = group["attempts"] - group["success"]
+        group["4xx"] = sum(n for status, n in group["http"].items() if status < 500)
+        group["5xx"] = sum(n for status, n in group["http"].items() if status >= 500)
+        # 只有統計紀錄能證明 PDF 真的有產出；回應 200 卻沒對到統計的，不能算齊全。
+        group["complete"] = max(0, min(group["success"], group["logged_ok"]) - group["word_only"])
+        group["unknown"] = max(0, group["success"] - group["logged_ok"])
+    return {**traffic, "warmup": warmup, "revisions": revisions, "blocked": blocked, "has_data": has_data}
+
+
+def _status_text(group: dict, low: int, high: int) -> str:
+    codes = "、".join(f"{status}×{count}" for status, count in sorted(group["http"].items()) if low <= status < high)
+    return f"（{codes}）" if codes else ""
+
+
+def _counter_text(counter: Counter, limit: int = 5) -> str:
+    return "、".join(f"{name}×{count}" for name, count in sorted(counter.items(), key=lambda item: (-item[1], item[0]))[:limit])
+
+
+def window_header(start: datetime, status: str) -> list[str]:
+    start = start.astimezone(TAIPEI_TZ)
+    end = start + timedelta(hours=WINDOW_HOURS)
+    return [
+        "🕒 三小時後端摘要｜考卷格式自動校正系統",
+        f"🆔 {window_id(start)}（同一識別碼重複出現時，以最後一則為準）",
+        f"📅 區間：{start:%Y-%m-%d %H:%M}–{end.hour or 24:02d}:00（台北，含起點不含終點）",
+        f"🔎 狀態：{status}",
+        f"⏲️ 查核完成：{taipei_now()}（台北）",
+    ]
+
+
+def format_window_summary(start: datetime, stats: dict, previous: dict, previous_sent: dict | None) -> list[str]:
+    lines = window_header(
+        start, "OK｜查詢成功，有資料" if stats["has_data"] else "NO_DATA｜查詢成功，這段時間沒有任何 API 呼叫（不是查詢失敗）"
+    )
+    for name, title in (("site", "🌐 正式網站"), ("synthetic", "🧪 合成測試")):
+        group = stats[name]
+        lines.append(f"{title}｜轉檔嘗試 {group['attempts']} 次：成功 {group['success']}、失敗 {group['failed']}｜分析 {group['analyze']} 次")
+        if name == "synthetic" and not (group["attempts"] or group["analyze"] or group["http"] or group["errors"] or group["logged_ok"]):
+            continue
+        lines.append(f"📄 成功內容：Word＋PDF 齊全 {group['complete']}、僅 Word／缺 PDF {group['word_only']}、無法確認 {group['unknown']}")
+        lines.append(
+            f"🚦 HTTP：4xx {group['4xx']} 次{_status_text(group, 400, 500)}｜5xx {group['5xx']} 次{_status_text(group, 500, 600)}"
+        )
+        lines.append(f"❌ 主要錯誤：{_counter_text(group['errors']) or '無'}")
+    warmup = stats["warmup"]
+    http_errors = f"、HTTP 異常 {warmup['http_errors']}" if warmup["http_errors"] else ""
+    lines.append(f"🔥 暖機｜呼叫 {warmup['calls']} 次：實際暖機 {warmup['warmed']}、略過 {warmup['skipped']}、失敗 {warmup['failed']}{http_errors}")
+    lines.append(f"⛔ 被擋下（403）｜{stats['blocked']} 次")
+    revisions = "、".join(f"{name}（{count} 筆）" for name, count in stats["revisions"].most_common(4))
+    lines.append(f"🏷️ 實際處理的 revision：{revisions or '無法核實（這段沒有請求）'}")
+
+    if previous_sent is None:
+        site = previous["site"]
+        lines.append(
+            f"⚠️ 上一段（{window_id(start - timedelta(hours=WINDOW_HOURS))}）查不到送出紀錄，補充正式網站數字："
+            f"嘗試 {site['attempts']}、成功 {site['success']}、失敗 {site['failed']}、缺 PDF {site['word_only']}、4xx {site['4xx']}、5xx {site['5xx']}"
+        )
+    else:
+        changes = [
+            f"{label} {int(_as_float(previous_sent[key]))}→{previous['site'][key]}"
+            for key, label in WINDOW_COMPARE.items()
+            if key in previous_sent and int(_as_float(previous_sent[key])) != previous["site"][key]
+        ]
+        if changes:
+            lines.append(f"🔁 上一段更正（{window_id(start - timedelta(hours=WINDOW_HOURS))}）：" + "、".join(changes))
+    lines.append("ℹ️ HTTP 200 只代表回應已送出，不代表文件內容或排版正確")
+    return lines
+
+
+def _query_failure_label(exc: Exception) -> str:
+    # 只回報分類，不帶錯誤原文（可能含網址或內部資訊）。
+    if isinstance(exc, LogQueryIncomplete):
+        return "紀錄太多沒讀完"
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {int(exc.code)}"
+    if isinstance(exc, OSError):
+        return "連線失敗或逾時"
+    return "未預期錯誤"
+
+
+def _query_window_logs(start: datetime, now: datetime, fetch) -> tuple[list[dict], dict[str, dict]]:
+    """回傳（上一段＋這一段的紀錄, 已送出的摘要）；瞬間斷線先重試一次再放棄。"""
+    span = timedelta(hours=WINDOW_HOURS)
+    for attempt in range(2):
+        try:
+            entries = fetch(
+                _log_window(start - span, start + span + WINDOW_LATE_MARGIN)
+                + ' AND (httpRequest.requestUrl:"/api/" OR jsonPayload.event:*)'
+            )
+            ledger = fetch(_log_window(start, now + timedelta(minutes=1)) + f' AND jsonPayload.event="{WINDOW_LEDGER_EVENT}"')
+            break
+        except Exception:
+            if attempt:
+                raise
+            time.sleep(WINDOW_QUERY_RETRY_SECONDS)
+    sent = {}
+    for entry in ledger:
+        payload = entry.get("jsonPayload") or {}
+        if payload.get("window_id"):
+            sent[payload["window_id"]] = payload.get("counts") or {}
+    return entries, sent
+
+
+def run_window_summary(start: datetime, now: datetime, dry_run: bool = False, fetch=None) -> tuple[dict, int]:
+    """產生並送出一段摘要。回傳非 2xx 代表請排程重試；同一段已送過就不再送。"""
+    fetch = fetch or (lambda filter_text: fetch_log_entries(filter_text, strict=True))
+    wid = window_id(start)
+    with _WINDOW_LOCK:
+        if not dry_run and wid in _WINDOW_SENT:
+            return {"ok": True, "window_id": wid, "status": "ALREADY_SENT", "sent": False, "duplicate": True}, 200
+        try:
+            entries, sent_windows = _query_window_logs(start, now, fetch)
+            stats = collect_window_stats(entries, start)
+            previous_start = start - timedelta(hours=WINDOW_HOURS)
+            previous = collect_window_stats(entries, previous_start)
+            lines = format_window_summary(start, stats, previous, sent_windows.get(window_id(previous_start)))
+        except Exception as exc:
+            label = _query_failure_label(exc)
+            app.logger.error("WINDOW_SUMMARY_FAILED %s %s %s", wid, type(exc).__name__, label)
+            if not dry_run and wid not in _WINDOW_FAILURE_NOTICED:
+                notice = window_header(start, f"QUERY_FAILED｜查詢失敗（{label}），這段的成果未知，不可當成沒有資料")
+                if send_google_chat(notice + ["🔁 之後若重試成功，會用同一識別碼補送"]):
+                    _WINDOW_FAILURE_NOTICED.add(wid)
+            return {"ok": False, "window_id": wid, "status": "QUERY_FAILED", "sent": False, "error": label}, 503
+        body = {"ok": True, "window_id": wid, "status": "OK" if stats["has_data"] else "NO_DATA", "sent": False, "duplicate": False,
+                "text": "\n".join(lines)}
+        if dry_run:
+            return body, 200
+        if wid in sent_windows:
+            _WINDOW_SENT.add(wid)
+            return {**body, "status": "ALREADY_SENT", "duplicate": True}, 200
+        if not send_google_chat(lines):
+            return {**body, "ok": False, "error": "Google Chat 沒有確認收到"}, 502
+        _WINDOW_SENT.add(wid)
+        # 送出紀錄：換機器時靠它認出已送過，下一段也靠它比對遲到日誌。
+        print(json.dumps({"severity": "INFO", "message": f"window summary sent {wid}", "event": WINDOW_LEDGER_EVENT, "window_id": wid,
+                          "counts": {key: stats["site"][key] for key in WINDOW_COMPARE}}, ensure_ascii=False), flush=True)
+        return {**body, "sent": True}, 200
+
+
+def _scheduled_time(now: datetime) -> datetime:
+    """排程原定時間在重試時不會變，用它決定區間，晚到的重試才不會跳到下一段。"""
+    try:
+        planned = datetime.fromisoformat(request.headers.get("X-CloudScheduler-ScheduleTime", "").replace("Z", "+00:00"))
+        if planned.tzinfo and timedelta(0) <= now - planned <= timedelta(days=1):
+            return planned
+    except ValueError:
+        pass
+    return now
+
+
+@app.post("/tasks/window-summary")
+def window_summary_task():
+    if not summary_caller_ok():
+        return error_response("未授權。", 403, "FORBIDDEN")
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
+    now = datetime.now(TAIPEI_TZ)
+    raw = str(data.get("window") or "").strip()
+    if raw:
+        try:
+            start = datetime.strptime(raw, "%Y-%m-%dT%H").replace(tzinfo=TAIPEI_TZ)
+        except ValueError:
+            start = None
+        if start is None or start.hour % WINDOW_HOURS or start > latest_closed_window(now) or now - start > WINDOW_MAX_AGE:
+            return error_response("window 要是 29 天內、已結束 5 分鐘以上的三小時起點，例如 2026-12-30T03。", 400, "INVALID_WINDOW")
+    else:
+        start = latest_closed_window(_scheduled_time(now))
+    body, status = run_window_summary(start, now, dry_run=str(data.get("dry_run")).lower() in ("1", "true"))
+    return jsonify(body), status
 
 
 @app.errorhandler(413)
