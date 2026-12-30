@@ -328,6 +328,18 @@ class WindowSummaryTests(unittest.TestCase):
         self.run_window()
         self.assertEqual(exam.build_daily_summary(day, fetch=self.logs), before)
 
+    def test_log_line_is_written_in_one_piece(self):
+        # 本文和換行分兩次寫，兩件同時完成時會黏成一行，Cloud Logging 就認不出來（2026-12-28 實際發生）。
+        writes = []
+
+        class Recorder(io.StringIO):
+            def write(self, text):
+                writes.append(text)
+                return len(text)
+        with contextlib.redirect_stdout(Recorder()):
+            exam.write_log_line({"event": "a"})
+        self.assertEqual(writes, ['{"event": "a"}\n'])
+
     def test_usage_log_marks_automation_without_storing_user_agent(self):
         for ua, expected in ((BROWSER, None), ("Mozilla/5.0 HeadlessChrome/140.0", True)):
             out = io.StringIO()

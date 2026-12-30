@@ -424,6 +424,17 @@ def reset_lo_timer() -> None:
     _LO_TIMER.source_kind = None
 
 
+_LOG_LINE_LOCK = threading.Lock()
+
+
+def write_log_line(record: dict) -> None:
+    """寫一行 JSON 紀錄。本文和換行必須一次寫出，否則兩件同時完成會黏成一行，Cloud Logging 認不出來而漏記。"""
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with _LOG_LINE_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
 # 自動化測試工具的瀏覽器標記。只用來判斷「是不是測試」，紀錄裡只留是／否，不留原始字串。
 AUTOMATED_UA = re.compile(
     r"HeadlessChrome|Playwright|Puppeteer|Selenium|PhantomJS|python-requests|python-urllib|curl/|Wget/|PostmanRuntime|node-fetch|undici",
@@ -442,7 +453,7 @@ def log_usage(event: str, **fields) -> None:
     if AUTOMATED_UA.search(request.headers.get("User-Agent", "")):
         record["automated"] = True
     record.update({key: value for key, value in fields.items() if value is not None})
-    print(json.dumps(record, ensure_ascii=False), flush=True)
+    write_log_line(record)
 
 
 # LibreOffice 設定檔夾「輪流借用」：第一次用一個新設定檔夾要多花好幾秒建立。
@@ -476,7 +487,7 @@ def convert_with_libreoffice(path: Path, target_ext: str, html_source: bool = Fa
             return _convert_with_libreoffice(path, target_ext, slot, html_source)
         except LibreOfficeCrash:
             # 剛啟動時偶爾會當掉（同時轉檔、設定檔夾還沒建好），換乾淨的設定檔夾再跑一次通常就好。
-            print(json.dumps({"severity": "INFO", "message": "libreoffice crashed, retrying", "event": "lo_crash_retry"}), flush=True)
+            write_log_line({"severity": "INFO", "message": "libreoffice crashed, retrying", "event": "lo_crash_retry"})
             shutil.rmtree(lo_profile_dir(slot), ignore_errors=True)
             return _convert_with_libreoffice(path, target_ext, slot, html_source)
     finally:
@@ -2668,8 +2679,8 @@ def run_warmup_conversion() -> None:
 @app.post("/api/warmup")
 def warmup():
     def done(warmed: bool, reason: str, seconds: float | None = None):
-        print(json.dumps({"severity": "INFO", "message": f"usage warmup {reason}", "event": "warmup",
-                          "warmed": warmed, "reason": reason, "seconds": seconds}, ensure_ascii=False), flush=True)
+        write_log_line({"severity": "INFO", "message": f"usage warmup {reason}", "event": "warmup",
+                          "warmed": warmed, "reason": reason, "seconds": seconds})
         return jsonify({"ok": True, "warmed": warmed, "reason": reason})
 
     if time.time() - _LAST_LO_RUN["at"] < WARM_FRESH_SECONDS:
@@ -2686,8 +2697,8 @@ def warmup():
         return done(True, "warmed", round(time.time() - started, 2))
     except Exception as exc:
         # 暖機失敗不影響老師，真的轉檔時會再試；只寫紀錄，不發通知。
-        print(json.dumps({"severity": "WARNING", "message": f"warmup failed: {exc}", "event": "warmup",
-                          "warmed": False, "reason": "failed"}, ensure_ascii=False), flush=True)
+        write_log_line({"severity": "WARNING", "message": f"warmup failed: {exc}", "event": "warmup",
+                          "warmed": False, "reason": "failed"})
         return jsonify({"ok": False, "warmed": False, "reason": "failed"})
     finally:
         _WARM_LOCK.release()
@@ -2710,8 +2721,8 @@ KNOWN_CRAWLER_UA = re.compile(
 def notify_blocked_origin(origin: str | None) -> None:
     user_agent = request.headers.get("User-Agent", "")
     if KNOWN_CRAWLER_UA.search(user_agent):
-        print(json.dumps({"severity": "INFO", "message": "blocked known crawler", "event": "crawler_blocked",
-                          "path": request.path, "ua": clean_text(user_agent, 160)}, ensure_ascii=False), flush=True)
+        write_log_line({"severity": "INFO", "message": "blocked known crawler", "event": "crawler_blocked",
+                          "path": request.path, "ua": clean_text(user_agent, 160)})
         return
     source = clean_text(origin, 120) or "（沒有來源標記，可能是程式直接呼叫）"
     if rate_limited(f"blocked:{client_ip()}", 1, 600) or recently_alerted(f"blocked|{source}", 1800):
@@ -3327,8 +3338,8 @@ def run_window_summary(start: datetime, now: datetime, dry_run: bool = False, fe
             return {**body, "ok": False, "error": "Google Chat 沒有確認收到"}, 502
         _WINDOW_SENT.add(wid)
         # 送出紀錄：換機器時靠它認出已送過，下一段也靠它比對遲到日誌。
-        print(json.dumps({"severity": "INFO", "message": f"window summary sent {wid}", "event": WINDOW_LEDGER_EVENT, "window_id": wid,
-                          "counts": {key: stats["site"][key] for key in WINDOW_COMPARE}}, ensure_ascii=False), flush=True)
+        write_log_line({"severity": "INFO", "message": f"window summary sent {wid}", "event": WINDOW_LEDGER_EVENT, "window_id": wid,
+                          "counts": {key: stats["site"][key] for key in WINDOW_COMPARE}})
         return {**body, "sent": True}, 200
 
 

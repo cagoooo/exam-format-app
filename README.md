@@ -87,9 +87,9 @@ Cloud Scheduler 工作 `exam-format-daily-summary`（`asia-east1`）每天 **07:
 - 端點只接受 `SUMMARY_INVOKER_EMAIL` 服務帳戶簽發、`aud` 等於 `SUMMARY_AUDIENCE` 的權杖，其他一律 403。
 - 手動補發某一天：`gcloud scheduler jobs run exam-format-daily-summary --location=asia-east1 --project=photopoet-ha364 --account=ipad@mail2.smes.tyc.edu.tw`（預設前一天）；指定日期可在工作的 body 帶 `{"date":"YYYY-MM-DD"}`，只看內容不發送加 `"dry_run": true`。
 
-### 三小時匿名後端摘要（程式已備妥，排程需本人核准後才建立）
+### 三小時匿名後端摘要（Google Chat）
 
-`POST /tasks/window-summary` 沿用每日摘要的服務帳戶、OIDC 檢查與 Google Chat webhook，把一個完整的台灣時間三小時區間（00–03、03–06…21–24）送到同一個聊天空間，讓無法登入 Cloud Console 的巡檢也能核對後端成果。**沒有排程呼叫就不會執行。**
+`POST /tasks/window-summary` 沿用每日摘要的服務帳戶、OIDC 檢查與 Google Chat webhook，把一個完整的台灣時間三小時區間（00–03、03–06…21–24）送到同一個聊天空間，讓無法登入 Cloud Console 的巡檢也能核對後端成果。
 
 - **狀態三選一**：`OK`（有資料）、`NO_DATA`（查詢成功但沒有任何 API 呼叫）、`QUERY_FAILED`（查不到，成果未知）。
 - **固定識別碼**：`EXAM3H-YYYYMMDD-HH`（HH 是起點）。同一段送成功後會在 Cloud Logging 留一筆 `jsonPayload.event="window_summary"`，重試或換機器時靠它避免重送；極少數情況（已送出但紀錄還沒查得到）仍可能重複，讀取端以同一識別碼的最後一則為準。
@@ -100,7 +100,7 @@ Cloud Scheduler 工作 `exam-format-daily-summary`（`asia-east1`）每天 **07:
 - 補跑某一段：body 帶 `{"window":"YYYY-MM-DDTHH"}`（29 天內）；只看內容不發送加 `"dry_run": true`。
 - 測試：`python -m unittest scripts.test_window_summary`（全部用合成日誌，不連線）。
 
-核准並部署後端之後，才建立排程（服務帳戶與 audience 照抄每日摘要工作的設定，不新增權限）：
+Cloud Scheduler 工作 `exam-format-window-summary`（每天 00:10 起每三小時一次，2026-12-30 核准）的建立指令如下，服務帳戶與 audience 照抄每日摘要工作，不新增權限：
 
 ```bash
 gcloud scheduler jobs create http exam-format-window-summary --location=asia-east1 --project=photopoet-ha364 \
